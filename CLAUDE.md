@@ -53,6 +53,8 @@
 ## Backup when the Claude limit is used up
 - `claude_on_ollama.py` (dashboard root, double-click; settings at the top) or `backup_ai/Claude on Ollama.cmd`: the same Claude Code, pointed at Ollama (`glm-5.3:cloud`, background
   `gpt-oss:120b-cloud`) with the aws-error-feed tools. Settings at the top of `backup_ai/claude_ollama.ps1`.
+- `claude_panes.py` (dashboard root, click play): local page (127.0.0.1:8790) with several Claude Code panes side by side
+  ("Ollama" = no Claude limit, "Claude" = plan), mic per pane (Edge/Chrome speech, F8). Settings at the top; page in `backup_ai/claude_panes.html`.
   If you are running on it: keep changes small, use review_change before committing, verify every diff.
 
 ## Rules

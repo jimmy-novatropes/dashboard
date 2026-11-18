@@ -63,34 +63,38 @@ def find_claude():
     return shutil.which("claude")
 
 
-def main():
-    global MODEL
-    # 1. Ollama running?
+def ollama_env(model):
+    """Env vars that point Claude Code at Ollama (used here and by claude_panes.py)."""
+    return {
+        "ANTHROPIC_BASE_URL": OLLAMA_URL,
+        "ANTHROPIC_AUTH_TOKEN": "ollama",
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": FAST_MODEL,
+        "ANTHROPIC_SMALL_FAST_MODEL": FAST_MODEL,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "API_TIMEOUT_MS": "600000",
+    }
+
+
+def prepare_ollama(claude):
+    """Ollama running, models pulled, dashboard tools added. Returns the model to use; raises RuntimeError."""
     try:
         say(f"Ollama {get_json('/api/version', 5).get('version')} at {OLLAMA_URL}")
     except Exception:
-        stop(f"Ollama isn't running at {OLLAMA_URL}.\n"
-             "Install it from https://ollama.com/download, open it, run `ollama signin`, then run this again.")
-
-    # 2. Models (cloud models are a tiny download; they need `ollama signin`)
-    if not have_model(MODEL) and not pull(MODEL):
-        say(f"Couldn't get {MODEL} - using {FALLBACK_MODEL} instead. (Signed in? Run: ollama signin)")
-        MODEL = FALLBACK_MODEL
-    for m in {MODEL, FAST_MODEL}:
+        raise RuntimeError(f"Ollama isn't running at {OLLAMA_URL}. Install it from https://ollama.com/download, "
+                           "open it, run `ollama signin`, then run this again.")
+    # Cloud models are a tiny download; they need `ollama signin`
+    model = MODEL
+    if not have_model(model) and not pull(model):
+        say(f"Couldn't get {model} - using {FALLBACK_MODEL} instead. (Signed in? Run: ollama signin)")
+        model = FALLBACK_MODEL
+    for m in {model, FAST_MODEL}:
         if not have_model(m) and not pull(m):
-            stop(f"Couldn't get {m}. Run `ollama signin` (Ollama Pro account) and try again.")
-
-    # 3. Claude Code installed?
-    claude = find_claude()
-    if not claude:
-        if input("Claude Code isn't installed. Install it now? (Y/n) ").strip().lower().startswith("n"):
-            stop("Install it later with: " + INSTALL_CLAUDE_CODE)
-        subprocess.call(INSTALL_CLAUDE_CODE, shell=True)
-        claude = find_claude()
-        if not claude:
-            stop("Claude Code still not found - open a new window and run this again.")
-
-    # 4. Dashboard tools (once, for every Claude Code session on this computer)
+            raise RuntimeError(f"Couldn't get {m}. Run `ollama signin` (Ollama Pro account) and try again.")
+    # Dashboard tools (once, for every Claude Code session on this computer)
     if ADD_DASHBOARD_TOOLS:
         have = subprocess.call([claude, "mcp", "get", "aws-error-feed"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
@@ -101,25 +105,33 @@ def main():
                              "-e", f"AWS_ERROR_FEED_REPOS={REPOS}",
                              "-e", "AWS_ERROR_FEED_AUTOSTART=0",
                              "--", sys.executable, os.path.join(DASH, "new_app", "mcp_server.py")])
+    return model
 
-    # 5. Point this window's Claude Code at Ollama
+
+def main():
+    # 1. Claude Code installed?
+    claude = find_claude()
+    if not claude:
+        if input("Claude Code isn't installed. Install it now? (Y/n) ").strip().lower().startswith("n"):
+            stop("Install it later with: " + INSTALL_CLAUDE_CODE)
+        subprocess.call(INSTALL_CLAUDE_CODE, shell=True)
+        claude = find_claude()
+        if not claude:
+            stop("Claude Code still not found - open a new window and run this again.")
+
+    # 2. Ollama, models, dashboard tools
+    try:
+        model = prepare_ollama(claude)
+    except RuntimeError as e:
+        stop(str(e))
+
+    # 3. Point this window's Claude Code at Ollama
     env = dict(os.environ)
     env.pop("ANTHROPIC_API_KEY", None)
-    env.update({
-        "ANTHROPIC_BASE_URL": OLLAMA_URL,
-        "ANTHROPIC_AUTH_TOKEN": "ollama",
-        "ANTHROPIC_MODEL": MODEL,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": MODEL,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": MODEL,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": FAST_MODEL,
-        "ANTHROPIC_SMALL_FAST_MODEL": FAST_MODEL,
-        "CLAUDE_CODE_SUBAGENT_MODEL": MODEL,
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "API_TIMEOUT_MS": "600000",
-    })
+    env.update(ollama_env(model))
     if os.name == "nt":
-        os.system(f"title Claude Code on Ollama ({MODEL})")
-    say(f"\nClaude Code on Ollama - model {MODEL} (background: {FAST_MODEL})")
+        os.system(f"title Claude Code on Ollama ({model})")
+    say(f"\nClaude Code on Ollama - model {model} (background: {FAST_MODEL})")
     say(f"Folder: {WORK}")
     say("Not using your Claude limit. Keep tasks small and check every diff.\n")
     # Own console window on Windows, so Claude Code always gets a real keyboard (not "--print" mode)

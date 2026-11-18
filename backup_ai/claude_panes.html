@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Claude Panes</title>
+<link rel="stylesheet" href="/x/xterm.css">
+<script src="/x/xterm.js"></script>
+<script src="/x/addon-fit.js"></script>
+<style>
+  :root { --bg:#14161a; --panel:#1c1f25; --line:#2c313a; --text:#d7dae0; --dim:#8a919c;
+          --ollama:#4fb8a8; --claude:#d9895b; --rec:#e5534b; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
+               font:13px/1.4 system-ui, "Segoe UI", sans-serif; }
+  body { display:flex; flex-direction:column; }
+  header { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:14px; font-weight:600; margin:0 8px 0 0; }
+  button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px;
+           padding:4px 10px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--dim); }
+  button.ollama { border-color:var(--ollama); color:var(--ollama); }
+  button.claude { border-color:var(--claude); color:var(--claude); }
+  .notes { color:var(--rec); margin-left:8px; }
+  .hint { color:var(--dim); margin-left:auto; }
+  #grid { flex:1; display:grid; gap:6px; padding:6px; min-height:0; }
+  .pane { display:flex; flex-direction:column; background:#000; border:1px solid var(--line);
+          border-radius:6px; min-height:0; min-width:0; overflow:hidden; }
+  .pane.focus { border-color:var(--dim); }
+  .pane.rec { border-color:var(--rec); }
+  .bar { display:flex; align-items:center; gap:6px; padding:3px 6px; background:var(--panel); }
+  .bar .tag { font-weight:600; font-size:12px; }
+  .bar .tag.ollama { color:var(--ollama); } .bar .tag.claude { color:var(--claude); }
+  .bar .heard { flex:1; color:var(--dim); font-style:italic; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .bar button { padding:1px 8px; font-size:12px; }
+  .bar button.mic.on { background:var(--rec); border-color:var(--rec); color:#fff; }
+  .term { flex:1; min-height:0; padding:2px 0 0 4px; }
+  .empty { margin:auto; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Claude Panes</h1>
+  <button class="ollama" data-new="ollama">+ Ollama pane</button>
+  <button class="claude" data-new="claude">+ Claude pane</button>
+  <span class="notes" id="notes"></span>
+  <span class="hint">Ollama = no Claude limit · Mic: 🎤 or F8 · Enter sends</span>
+</header>
+<div id="grid"></div>
+
+<script>
+const grid = document.getElementById("grid");
+const panes = new Map();         // id -> {el, term, fit, ws, mode}
+let cfg = {}, focused = null, rec = null, recPane = null;
+
+async function api(path, body) {
+  const r = await fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"},
+                                      body:JSON.stringify(body)} : {});
+  return r.json();
+}
+
+function layout() {
+  const n = Math.max(panes.size, 1);
+  const cols = n <= 3 ? n : n === 4 ? 2 : 3;
+  grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0,1fr))`;
+  grid.style.gridTemplateRows = `repeat(${Math.ceil(n / cols)}, minmax(0,1fr))`;
+  if (!panes.size) grid.innerHTML = '<div class="empty">No sessions. Add one above.</div>';
+  else grid.querySelector(".empty")?.remove();
+  requestAnimationFrame(() => panes.forEach(fitPane));
+}
+
+function fitPane(p) {
+  try { p.fit.fit(); } catch (e) {}
+  if (p.ws?.readyState === 1) p.ws.send(JSON.stringify({t:"resize", rows:p.term.rows, cols:p.term.cols}));
+}
+
+function setFocus(id) {
+  focused = id;
+  panes.forEach((p, k) => p.el.classList.toggle("focus", k === id));
+}
+
+function addPane(info, before) {
+  const el = document.createElement("div");
+  el.className = "pane";
+  const label = info.mode === "ollama" ? "Ollama" : "Claude plan";
+  el.innerHTML = `<div class="bar"><span class="tag ${info.mode}">${label}</span><span class="heard"></span>
+    <button class="mic" title="Speak into this pane (F8)">🎤</button>
+    <button class="restart" title="Restart this session">⟳</button>
+    <button class="close" title="Close this session">✕</button></div><div class="term"></div>`;
+  before ? grid.insertBefore(el, before) : grid.appendChild(el);
+  const term = new Terminal({fontSize:cfg.font || 13, cursorBlink:true, scrollback:5000,
+    fontFamily:'"Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace',
+    theme:{background:"#000000"}});
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.attachCustomKeyEventHandler(e => e.key !== "F8");   // F8 = mic, never typed
+  term.open(el.querySelector(".term"));
+  const p = {id:info.id, el, term, fit, mode:info.mode, ws:null};
+  panes.set(info.id, p);
+  connect(p);
+  term.onData(d => p.ws?.readyState === 1 && p.ws.send(JSON.stringify({t:"in", d})));
+  term.textarea?.addEventListener("focus", () => setFocus(p.id));
+  el.addEventListener("mousedown", () => setFocus(p.id));
+  el.querySelector(".mic").onclick = () => toggleMic(p.id);
+  el.querySelector(".close").onclick = () => closePane(p.id);
+  el.querySelector(".restart").onclick = () => restartPane(p.id);
+  return p;
+}
+
+function connect(p) {
+  const ws = new WebSocket(`ws://${location.host}/ws/${p.id}`);
+  p.ws = ws;
+  ws.onopen = () => fitPane(p);
+  ws.onmessage = e => { const m = JSON.parse(e.data); if (m.t === "out") p.term.write(m.d); };
+}
+
+async function newPane(mode) {
+  const info = await api("/api/new", {mode});
+  if (info.error) return alert(info.error);
+  const p = addPane(info); layout(); setFocus(p.id); p.term.focus();
+}
+
+async function closePane(id) {
+  const p = panes.get(id); if (!p) return;
+  if (recPane === id) stopMic();
+  p.ws?.close(); p.term.dispose(); p.el.remove(); panes.delete(id);
+  await api("/api/close", {id}); layout();
+}
+
+async function restartPane(id) {
+  const old = panes.get(id); if (!old) return;
+  const info = await api("/api/new", {mode:old.mode, replace:id});
+  if (info.error) return alert(info.error);
+  if (recPane === id) stopMic();
+  old.ws?.close(); old.term.dispose();
+  const p = addPane(info, old.el); old.el.remove(); panes.delete(id);
+  layout(); setFocus(p.id); p.term.focus();
+}
+
+// ---- microphone (Web Speech API: Edge / Chrome)
+function toggleMic(id) {
+  if (recPane === id) return stopMic();
+  stopMic();
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return alert("Speech isn't supported in this browser. Open this page in Edge or Chrome.");
+  const p = panes.get(id); if (!p) return;
+  rec = new SR(); recPane = id;
+  rec.lang = cfg.mic_lang || "en-US"; rec.continuous = true; rec.interimResults = true;
+  const heard = p.el.querySelector(".heard");
+  rec.onresult = e => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) {
+        const text = r[0].transcript.trim();
+        if (text && p.ws?.readyState === 1) {
+          p.ws.send(JSON.stringify({t:"in", d:text + " "}));
+          if (cfg.mic_enter) p.ws.send(JSON.stringify({t:"in", d:"\r"}));
+        }
+      } else interim += r[0].transcript;
+    }
+    heard.textContent = interim;
+  };
+  rec.onerror = e => { heard.textContent = "mic: " + e.error; };
+  rec.onend = () => { if (recPane === id) try { rec.start(); } catch (e) { stopMic(); } };  // keep listening
+  rec.start();
+  p.el.classList.add("rec"); p.el.querySelector(".mic").classList.add("on");
+  setFocus(id); p.term.focus();
+}
+
+function stopMic() {
+  if (!rec) return;
+  const p = panes.get(recPane); recPane = null;
+  try { rec.stop(); } catch (e) {}
+  rec = null;
+  if (p) { p.el.classList.remove("rec"); p.el.querySelector(".mic").classList.remove("on");
+           p.el.querySelector(".heard").textContent = ""; }
+}
+
+document.addEventListener("keydown", e => {
+  if (e.key === "F8") { e.preventDefault(); e.stopPropagation(); if (focused) toggleMic(focused); }
+}, true);
+document.querySelectorAll("[data-new]").forEach(b => b.onclick = () => newPane(b.dataset.new));
+window.addEventListener("resize", () => panes.forEach(fitPane));
+
+(async () => {
+  cfg = await api("/api/state");
+  if (!cfg.modes.includes("ollama")) document.querySelector('[data-new="ollama"]').disabled = true;
+  document.getElementById("notes").textContent = cfg.notes.join(" · ");
+  cfg.sessions.forEach(s => addPane(s));
+  layout();
+  const first = panes.values().next().value;
+  if (first) { setFocus(first.id); first.term.focus(); }
+})();
+</script>
+</body>
+</html>
