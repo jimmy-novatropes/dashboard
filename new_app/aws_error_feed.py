@@ -66,6 +66,7 @@ import aws_health  # noqa: E402 (health / efficiency stats, system log, Drain3 s
 import aws_prefs  # noqa: E402  (project priority / on-demand projects, local model picker)
 import aws_tasks  # noqa: E402  (tasks / follow-ups, kept in tasks.db)
 import aws_intake  # noqa: E402  (daily: yesterday's Gmail + Fireflies -> proposed tasks)
+import aws_prclose  # noqa: E402  (close tasks from merged "Fixes: TASK-n" PRs)
 import aws_brief  # noqa: E402  (daily morning brief written by the tower's model)
 import aws_updates  # noqa: E402  (weekly client update email drafts -> proposed tasks)
 import aws_quality  # noqa: E402  (triage outcomes + eval, diff review, bug-class sweep, bad-deploy alerts)
@@ -2239,6 +2240,7 @@ PERSONAL = None       # personal tasks (personal.db)
 PRESEARCH = None      # their background researcher
 INTAKE = None
 BRIEF = None
+PRCLOSE = None
 UPDATES = None
 
 
@@ -2459,6 +2461,11 @@ def make_handler(store, workers, cfg):
                     return self.json({"items": items, "open_total": sum(c["open"] for c in TASKS.counts().values())})
                 if path == "/api/tasks/counts":
                     return self.json(TASKS.counts())
+                if path == "/api/tasks/ready":               # carries a PR or a draft = waiting on you
+                    return self.json({"items": TASKS.ready(q.get("client", "")),
+                                      "pr_close": PRCLOSE.last if PRCLOSE else None})
+                if path == "/api/tasks/prclose/run":
+                    return self.json(PRCLOSE.scan() if PRCLOSE else {"error": "PR close not loaded"})
                 if path == "/api/tasks/clients":
                     return self.json(TASKS.clients())
                 if path == "/api/tasks/get":
@@ -3820,6 +3827,9 @@ def main():
     global INTAKE
     INTAKE = aws_intake.Intake(LLM, TASKS, cfg, HERE, lambda: sorted({w.profile for w in workers}))
     INTAKE.start()
+    global PRCLOSE
+    PRCLOSE = aws_prclose.PRClose(TASKS, os.path.dirname(os.path.dirname(HERE)), print)
+    PRCLOSE.start()
     global BRIEF
     BRIEF = aws_brief.Brief(LLM, TASKS, lambda: brief_context(store, workers, cfg), *aws_local.TEMPLATES["brief"])
     BRIEF.start()

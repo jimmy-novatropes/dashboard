@@ -2835,6 +2835,10 @@ def _task_line(it, today):
     if it["status"] == "done":
         return [head]
     rows = [head]
+    if it.get("pr_url"):
+        rows.append("   READY - PR: " + it["pr_url"])
+    elif it.get("draft"):
+        rows.append("   READY - draft: " + cap(it["draft"].replace("\n", " "), 220))
     if it.get("request") and it["request"] != it["title"]:
         rows.append("   request: " + cap(it["request"].replace("\n", " "), 220))
     if it.get("reason"):
@@ -2852,10 +2856,20 @@ def tasks_list(status: str = "", client: str = "", search: str = "", done_days: 
                detail: str = "brief") -> str:
     """The user's task list kept in the dashboard (tasks.db, local only). Default: everything not done
     + items done in the last done_days. status: open | in_progress | waiting | done | proposed (from the daily
-    mail/meeting intake, waiting for accept) | dismissed | all (comma list ok).
+    mail/meeting intake, waiting for accept) | dismissed | all (comma list ok) | ready (only tasks that carry a
+    PR or a draft = what actually waits on the user).
     detail="brief" (default): one line per task (id, status, priority, due, client, title), done items only
     counted unless status asks for them. detail="full": + request, reason, links, ref.
     Call this before tasks_add (e.g. when turning recent emails into tasks) to see what is already tracked."""
+    if status == "ready":
+        r = api("/api/tasks/ready", client=client)
+        if r.get("error"):
+            return r["error"]
+        today = time.strftime("%Y-%m-%d")
+        out = [f"{len(r['items'])} ready for you (carry a PR or a draft)"]
+        for it in r["items"]:
+            out += _task_line(it, today)
+        return finish(out)
     r = api("/api/tasks", status=status, client=client, q=search, done_days=done_days)
     if r.get("error"):
         return r["error"]
@@ -2907,12 +2921,14 @@ def tasks_add(items: list[dict]) -> str:
 @guard
 def tasks_update(id: int, status: str = "", priority: str = "", due: str = "", title: str = "",
                  request: str = "", reason: str = "", client: str = "", notes: str = "",
-                 links: list[str] | None = None) -> str:
+                 links: list[str] | None = None, pr_url: str = "", draft: str = "") -> str:
     """Change one task: status (open | in_progress | waiting | done), priority (high|normal|low),
     due (YYYY-MM-DD, or "none" to clear), title, request, reason, client, notes (replaces the notes),
-    links (replaces the list). Only the fields you pass change."""
+    links (replaces the list), pr_url (the fix's pull request) or draft (finished text / exact command).
+    A task with pr_url or draft counts as READY for the user; put "Fixes: TASK-<id>" in the PR so merging
+    it closes the task. Only the fields you pass change."""
     f = {k: v for k, v in dict(status=status, priority=priority, due=due, title=title, request=request,
-                              reason=reason, client=client, notes=notes).items() if v}
+                              reason=reason, client=client, notes=notes, pr_url=pr_url, draft=draft).items() if v}
     if f.get("due", "").lower() == "none":
         f["due"] = ""
     if links is not None:
