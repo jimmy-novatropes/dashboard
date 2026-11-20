@@ -1470,6 +1470,12 @@ def brief_context(store, workers, cfg):
         out.append(f"\n## Tasks\nproposed from yesterday's mail / meetings: {len(prop)}"
                    + (": " + "; ".join(f"{t['title']} ({t.get('client') or '-'})" for t in prop[:10]) if prop else ""))
         out.append(f"overdue: {len(over)}" + (": " + "; ".join(f"{t['title']} (due {t['due']})" for t in over[:10]) if over else ""))
+        ready = TASKS.ready()
+        out.append(f"READY for you (a fix PR or draft is attached - review / merge): {len(ready)}"
+                   + (": " + "; ".join(f"#{t['id']} {t['title']} ({t.get('client') or '-'}) {t.get('pr_url') or 'draft'}"
+                                       for t in ready[:15]) if ready else ""))
+        if PRCLOSE and PRCLOSE.last.get("closed"):
+            out.append("closed by merged PRs since the last scan: " + "; ".join(PRCLOSE.last["closed"][:10]))
     return "\n".join(out)
 
 
