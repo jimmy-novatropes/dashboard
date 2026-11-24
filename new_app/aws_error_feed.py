@@ -51,6 +51,17 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+# Windows: the dashboard runs under pythonw (no console), so every console program it starts
+# (gh, git, ollama, ...) would flash its own window. Start them all without a window.
+if os.name == "nt":
+    import subprocess as _sp
+    _popen_init = _sp.Popen.__init__
+
+    def _popen_no_window(self, *a, **kw):
+        kw["creationflags"] = kw.get("creationflags", 0) | _sp.CREATE_NO_WINDOW
+        _popen_init(self, *a, **kw)
+    _sp.Popen.__init__ = _popen_no_window
+
 try:
     import boto3
     from botocore.config import Config as BotoConfig
