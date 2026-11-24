@@ -93,7 +93,9 @@ Cloud model (Ollama Pro, `gpt-oss:120b-cloud`): `cloud_llm` in `new_app/config.j
 background triage included (back to the local GPU after a cloud failure or above `BACKGROUND_CLOUD_MAX_PCT` of the
 daily cap; `LOCAL_ONLY_KINDS` in `aws_local.py`, `cloud_llm.local_kinds` in config.json).
 Long results of get_log_lines / list_error_patterns / investigate / clients_status come back as a cloud-model
-summary; add `raw=True` only to check exact lines before editing. `tasks_list` is one line per task (`detail="full"` for more).
+summary; add `raw=True` only to check exact lines before editing. `tasks_list` is one line per task (`detail="full"` for more, first 25; proposed intake items only counted - `status="proposed"` lists them).
+Call `tasks_list` once per conversation and reuse it; after `tasks_update` the reply already shows the changed task.
+`more_tools()` list is compact; `more_tools(name, args="help")` gives one tool's full description. `repo_map` lists 100 files (pass `focus=` or `max_entries=`).
 
 <!-- graphify-usage:start -->
 ## Graphify MCP (all client repos)

@@ -56,7 +56,7 @@ except OSError:
     pass
 _active = {"url": None, "at": 0.0}
 MAX_OUT = 40_000          # keep tool results a sensible size for the conversation
-LINES_SUMMARY_MIN_CHARS = 6000   # get_log_lines brief: longer than this (~1.5k tokens) -> the tower's model summarizes
+LINES_SUMMARY_MIN_CHARS = 4000   # get_log_lines brief: longer than this (~1k tokens) -> the tower's model summarizes
 LINES_SUMMARY_READ = 200         # lines the model reads for that summary (cloud model; local if the cloud is off)
 LINES_SUMMARY_WAIT = 90          # seconds to wait for the summary, else the folded lines are returned
 DIGEST_MIN_CHARS = 6000          # list_error_patterns / investigate / clients_status: longer than this -> the tower's
@@ -77,6 +77,13 @@ LOCAL_OLLAMA_MODELS = ["qwen2.5-coder", "qwen3", "llama3"]   # first installed o
 LOCAL_OLLAMA_WAIT = 90           # seconds
 LOCAL_OLLAMA_READ = 48_000       # chars of tool output the local model reads
 PATTERNS_BRIEF_LIMIT = 12        # list_error_patterns brief: one line per pattern, at most this many
+TASKS_TITLE_CHARS = 100          # tasks_list brief: title shortened to this many characters
+TASKS_FULL_MAX = 25              # tasks_list detail="full": whole entries for the first N (not-done first; limit= raises it)
+TASKS_LIST_PROPOSED = False      # tasks_list default: list "proposed" (intake inbox) items one by one; False = only count them
+MORE_TOOLS_DESC_CHARS = 45       # more_tools() list: description characters per tool (args="help" = full description)
+REPO_MAP_ENTRIES = 100           # repo_map without focus: files listed (max_entries= raises it)
+REPO_MAP_SYMS = 6                # repo_map: function names shown per file
+REPO_MAP_PURPOSE_CHARS = 100     # repo_map: characters of each file's one-line purpose
 
 INSTRUCTIONS = """\
 Read-only access to the user's AWS Error Feed dashboard on their tower: CloudWatch Logs + Step Functions
@@ -263,6 +270,11 @@ def t(ms):
 
 def cap(text, n):
     return text if len(text) <= n else text[:n] + f"\n… [{len(text) - n} more chars]"
+
+
+def short(text, n):
+    """One-line cut: text up to n characters, ending in … when shortened."""
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
 def chronic(g):
@@ -2206,9 +2218,11 @@ def _symbols(text, ext):
 
 @tool()
 @guard
-def repo_map(repo: str, focus: str = "", budget: int = 0, describe: bool = True, max_entries: int = 250) -> str:
+def repo_map(repo: str, focus: str = "", budget: int = 0, describe: bool = True, max_entries: int = 0) -> str:
     """Repo layout: files, line counts, functions and a cached one-line purpose each. focus="words"
-    returns only the most relevant files (and their callers) within `budget` tokens."""
+    returns only the most relevant files (and their callers) within `budget` tokens. Without focus the first
+    max_entries files are listed (default 100; raise it or map a sub-folder for more)."""
+    max_entries = max_entries or REPO_MAP_ENTRIES
     try:
         root = _resolve(repo)
     except ValueError as ex:
@@ -2280,8 +2294,9 @@ def repo_map(repo: str, focus: str = "", budget: int = 0, describe: bool = True,
             continue
         for i in sorted(items, key=lambda x: x["name"]):
             shown += 1
-            syms = (" · " + ", ".join(i["syms"][:8]) + ("…" if len(i["syms"]) > 8 else "")) if i["syms"] else ""
+            syms = (" · " + ", ".join(i["syms"][:REPO_MAP_SYMS]) + ("…" if len(i["syms"]) > REPO_MAP_SYMS else "")) if i["syms"] else ""
             p = purposes.get(i["name"])
+            p = short(p, REPO_MAP_PURPOSE_CHARS) if p else p
             out.append(f"  {os.path.basename(i['name'])} ({i['lines']})" + (f" — {p}" if p else "") + syms)
     other = {d: c for d, c in data_counts.items() if d not in by_dir and d != "."}
     if other:
@@ -2802,19 +2817,24 @@ def new_repo(name: str) -> str:
 def more_tools(name: str = "", args: str = "{}") -> str:
     """Every other aws-error-feed tool (infrastructure, schedules, deploys, partner APIs, notes, mutes,
     reports, runs, history, system_health, project_priority, switch_model...). Call with no name for the
-    list, then more_tools(name, args=JSON)."""
+    list, then more_tools(name, args=JSON); args="help" gives that tool's full description."""
+    import inspect
     if not name:
         rows = []
         for n, f in sorted(REGISTRY.items()):
             if n in EXPOSED:
                 continue
-            import inspect
-            sig = ", ".join(p for p in inspect.signature(f).parameters)
-            rows.append(f"- {n}({sig}): {((f.__doc__ or '').strip().splitlines() or [''])[0][:150]}")
-        return "Call more_tools(name=\"<tool>\", args='{\"param\": value}'):\n" + "\n".join(rows)
+            sig = ",".join(p for p in inspect.signature(f).parameters)
+            d = " ".join((f.__doc__ or "").split())
+            d = d[:MORE_TOOLS_DESC_CHARS].rsplit(" ", 1)[0] + "…" if len(d) > MORE_TOOLS_DESC_CHARS else d
+            rows.append(f"{n}({sig}): {d}")
+        return ("more_tools(name=\"<tool>\", args='{\"param\": value}'); args=\"help\" = full description.\n"
+                + "\n".join(rows))
     f = REGISTRY.get(name)
     if not f:
         return f"Unknown tool {name!r}. Call more_tools() for the list."
+    if (args or "").strip().lower() == "help":
+        return f"{name}{inspect.signature(f)}\n{inspect.cleandoc(f.__doc__ or '')}"
     try:
         kw = json.loads(args or "{}")
     except ValueError as ex:
@@ -2822,7 +2842,6 @@ def more_tools(name: str = "", args: str = "{}") -> str:
     try:
         return getattr(f, "__wrapped__", f)(**kw)
     except TypeError as ex:
-        import inspect
         return f"Wrong arguments for {name}: {ex}. Signature: {name}{inspect.signature(f)}"
 
 
@@ -2853,13 +2872,14 @@ def _task_line(it, today):
 @tool()
 @guard
 def tasks_list(status: str = "", client: str = "", search: str = "", done_days: float = 7,
-               detail: str = "brief") -> str:
+               detail: str = "brief", limit: int = 0) -> str:
     """The user's task list kept in the dashboard (tasks.db, local only). Default: everything not done
     + items done in the last done_days. status: open | in_progress | waiting | done | proposed (from the daily
     mail/meeting intake, waiting for accept) | dismissed | all (comma list ok) | ready (only tasks that carry a
     PR or a draft = what actually waits on the user).
     detail="brief" (default): one line per task (id, status, priority, due, client, title), done items only
-    counted unless status asks for them. detail="full": + request, reason, links, ref.
+    counted unless status asks for them; proposed items only counted unless status/client/search asks for them.
+    detail="full": + request, reason, links, ref for the first `limit` tasks (default 25; narrow with client/search).
     Call this before tasks_add (e.g. when turning recent emails into tasks) to see what is already tracked."""
     if status == "ready":
         r = api("/api/tasks/ready", client=client)
@@ -2878,14 +2898,23 @@ def tasks_list(status: str = "", client: str = "", search: str = "", done_days: 
     out = [f"{len([i for i in items if i['status'] != 'done'])} not done, {len([i for i in items if i['status'] == 'done'])} done "
            f"(shown) — dashboard: {link(tab='tasks')}"]
     if detail == "full":
-        for it in items:
+        n_full = limit or TASKS_FULL_MAX
+        items = sorted(items, key=lambda i: i["status"] == "done")       # not-done first
+        for it in items[:n_full]:
             out += _task_line(it, today)
+        if len(items) > n_full:
+            out.append(f"({len(items) - n_full} more not shown - limit={len(items)}, or narrow with status=/client=/search=.)")
         return finish(out if items else out + ["No tasks match."])
     show_done = "done" in status or "all" in status
+    show_prop = TASKS_LIST_PROPOSED or bool(status or client or search)
     done = [i for i in items if i["status"] == "done"]
+    prop = [i for i in items if i["status"] == "proposed"]
     for it in items:
-        if it["status"] != "done" or show_done:
-            out.append(_task_line(it, today)[0])
+        if (it["status"] != "done" or show_done) and (it["status"] != "proposed" or show_prop):
+            line = _task_line(dict(it, title=short(it["title"], TASKS_TITLE_CHARS)), today)[0]
+            out.append(line)
+    if prop and not show_prop:
+        out.append(f"({len(prop)} proposed from the intake, waiting for accept - status=\"proposed\" lists them.)")
     if done and not show_done:
         out.append(f"({len(done)} done in the last {done_days:g} days - status=\"done\" lists them.)")
     out.append("Request / reason / links per task: detail=\"full\" (add search= or client= to narrow).")
