@@ -28,6 +28,7 @@ import traceback
 import urllib.request
 
 import aws_local
+import aws_claude_plan
 
 # ------------------------------------------------------------------ settings
 KEEP_DAYS = 14                    # how long health rows are kept
@@ -640,6 +641,12 @@ class Health:
         }
         snap["cloud"] = self.cloud_stats(llm, cloud_calls, cnt, now)
         snap["claude"] = self.claude_stats(now)
+        plan = getattr(self, "plan", None)
+        try:
+            snap["claude_plan"] = plan.stats(now) if plan else None
+        except Exception as ex:
+            snap["claude_plan"] = None
+            self.event("error", "claude_plan", "stats", f"{type(ex).__name__}: {ex}")
         tk = lambda rs: sum((r["prompt_tok"] or 0) + (r["gen_tok"] or 0) for r in rs)
         cl = snap["claude"]
         snap["overview"] = [
@@ -651,6 +658,11 @@ class Health:
              "usd_7d": round(sum(x["usd"] for x in snap["cloud"]["by_kind"]), 4)},
             {"who": "Claude (via the connector)", "today": cl["today"]["tokens"], "d7": cl["d7"]["tokens"],
              "calls_today": cl["today"]["calls"], "usd_today": None, "usd_7d": None}]
+        cp = snap["claude_plan"]
+        if cp:
+            snap["overview"].append({"who": "Claude plan, all models (session logs)", "today": cp["today"]["tokens"],
+                                     "d7": cp["week"]["tokens"], "calls_today": cp["today"]["msgs"],
+                                     "usd_today": None, "usd_7d": None})
         snap["recommendations"] = recommendations(snap)
         self._snap, self._snap_at = snap, time.time()
         return snap
@@ -801,7 +813,8 @@ def recommendations(s):
         add("bad", "AWS", f"Not connected: {', '.join(s['accounts_down'])}", "aws sso login --profile <name> on the tower.")
     if s["db_mb"] and s["db_mb"] > DB_WARN_MB:
         add("warn", "Disk", f"errors.db is {s['db_mb']} MB.", "Lower keep_hours or exclude chatty log groups.")
-    if not out:
+    aws_claude_plan.recommendations(s.get("claude_plan"), add)
+    if not [x for x in out if x["area"] != "Claude plan" or x["sev"] != "ok"]:
         add("ok", "All", "Nothing to improve right now - everything is within its targets.", "")
     order = {"bad": 0, "warn": 1, "info": 2, "ok": 3}
     return sorted(out, key=lambda x: order[x["sev"]])
@@ -844,6 +857,8 @@ def text_report(s):
         lines.append(f"CLAUDE (connector -> Claude, ~chars/4): today {cl['today']['calls']} calls ~{k(cl['today']['tokens'])} tokens; "
                      f"7d {cl['d7']['calls']} calls ~{k(cl['d7']['tokens'])}; top 7d: "
                      + ", ".join(f"{x['tool']} {x['share_pct']}%" for x in cl["by_tool"][:4]))
+    if s.get("claude_plan") is not None:
+        lines.append(aws_claude_plan.text_line(s["claude_plan"]))
     t = s["triage"]["7d"]
     lines.append(f"TRIAGE 7d: {t['triaged']} verdicts {t['verdicts']}, unclear {t['unclear_pct']}%, "
                  f"downgraded {t['downgraded_pct']}%, backlog {s['triage']['backlog']}")

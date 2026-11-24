@@ -57,6 +57,12 @@
   ("Ollama" = no Claude limit, "Claude" = plan), mic per pane (Edge/Chrome speech, F8). Settings at the top; page in `backup_ai/claude_panes.html`.
   If you are running on it: keep changes small, use review_change before committing, verify every diff.
 
+## Claude plan usage (new_app/aws_claude_plan.py)
+- Health tab "Claude plan (all models)": token usage from Claude Code / Cowork (desktop) session logs (`~/.claude/projects`,
+  `%APPDATA%/Claude/local-agent-mode-sessions`), tower read by the dashboard, laptop pushed by the connector
+  (`/api/claude_plan/push`). Weighted with API prices ("API-equivalent $"). Plan % typed from claude.ai calibrates it
+  and projects when the weekly limit runs out. claude.ai chats / cloud sessions aren't on disk. Settings at the top of the file.
+
 ## Rules
 - Keep `old_app` and `new_app` in sync for shared fixes; they differ only in port (8765/8766), the local
   model default (off/on), `mcp_server.py` default URL and `install_autostart.ps1`.

@@ -82,6 +82,7 @@ import aws_brief  # noqa: E402  (daily morning brief written by the tower's mode
 import aws_updates  # noqa: E402  (weekly client update email drafts -> proposed tasks)
 import aws_quality  # noqa: E402  (triage outcomes + eval, diff review, bug-class sweep, bad-deploy alerts)
 import aws_personal  # noqa: E402  (personal tasks + background Ollama research, personal.db)
+import aws_claude_plan  # noqa: E402  (Claude plan usage, all models: session logs on tower + laptop)
 import aws_research  # noqa: E402  (web research: Ollama web search + fetch, cloud model writes a cited report)
 DAY_MS = 86_400_000
 LEVELS = ("error", "suspect", "warning", "info", "platform")
@@ -2248,6 +2249,7 @@ AIJOBS = None
 TRIAGE = None
 QUALITY = None
 HEALTH = None
+PLAN = None           # Claude plan usage (aws_claude_plan)
 DRAIN = None
 PREFS = None
 PICKER = None
@@ -2566,7 +2568,7 @@ def make_handler(store, workers, cfg):
             u = urlparse(self.path)
             if u.path not in ("/api/ai/read", "/api/ai/prompt", "/api/ai/filemap", "/api/ai/filemap_known",
                               "/api/ai/research", "/api/ai/review", "/api/tasks/add", "/api/tasks/update",
-                              "/api/personal/add", "/api/personal/update"):
+                              "/api/personal/add", "/api/personal/update", "/api/claude_plan/push"):
                 return self.send(404, "not found", "text/plain")
             n = int(self.headers.get("Content-Length") or 0)
             if n > 12_000_000:
@@ -2575,6 +2577,10 @@ def make_handler(store, workers, cfg):
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             except ValueError:
                 return self.send(400, "bad json", "text/plain")
+            if u.path == "/api/claude_plan/push":
+                if not PLAN or not isinstance(body, dict):
+                    return self.json({"error": "claude plan not loaded"})
+                return self.json({"ok": True, "added": PLAN.add_rows(body.get("rows") or [], str(body.get("host") or "?")[:60])})
             if u.path.startswith("/api/tasks/"):
                 return self.tasks_post(u.path, body if isinstance(body, dict) else {"items": body})
             if u.path.startswith("/api/personal/"):
@@ -2664,6 +2670,15 @@ def make_handler(store, workers, cfg):
                     threading.Thread(target=BRIEF.make, daemon=True).start()
                     return self.json({"started": True, **BRIEF.latest(), "busy": True})
                 return self.json(BRIEF.latest())
+            if u.path == "/api/claude_plan/mark":
+                if not PLAN:
+                    return self.json({"error": "claude plan not loaded"})
+                try:
+                    r = PLAN.mark(q.get("pct"), q.get("reset_weekday"), q.get("reset_hour"))
+                except ValueError as ex:
+                    return self.json({"error": str(ex)})
+                HEALTH._snap = None
+                return self.json(r)
             if u.path in ("/api/health", "/api/health/text"):
                 snap = HEALTH.snapshot(LLM, TRIAGE, DRAIN, cfg["keep_hours"], force=bool(q.get("force")))
                 if u.path.endswith("/text"):
@@ -3304,6 +3319,23 @@ async function loadHealth(){
   const lo=(rt.loaded||[]).map(x=>`${esc(x.name)}: <b style="color:var(${x.gpu_pct>=98?'--ok':'--err'})">${f(x.gpu_pct,'%')} on GPU</b> (${x.vram_gb}/${x.size_gb} GB), context ${f(x.context)}`).join('<br>')||'nothing loaded right now';
   h+=sec('Tower / local model',`<div class="ev info" style="padding:8px 12px"><div><b>${esc(m.name)}</b> — ${m.ready?'<span style="color:var(--ok)">ready</span>':esc(m.detail)} · Ollama ${esc(rt.version||'?')} · num_ctx ${m.num_ctx} · parallel ${m.parallel} · queue: ${q.running||0} running, ${q.waiting_claude||0} waiting (Claude), ${q.waiting_triage||0} waiting (triage)</div><div class="small">${lo}</div></div>`);
   h+=tbl(['Window','#Calls','#Failed','#Avg / p95','#Tok/s out','#Tok/s in','#Wait p95 Claude / triage','#Input cut','#Answer cut','#Bad JSON','#Reloads'],['1h','24h','7d'].map(w=>{const a=s.llm[w]||{};return a.calls?`<tr><td>${w}</td><td class="num">${a.calls}</td><td class="num">${a.error_pct}%</td><td class="num">${a.avg_s}s / ${a.p95_s}s</td><td class="num">${f(a.gen_tps)}</td><td class="num">${f(a.prompt_tps)}</td><td class="num">${a.wait_p95_s}s / ${a.wait_bg_p95_s}s</td><td class="num">${a.truncated_pct}%</td><td class="num">${a.cut_off_pct}%</td><td class="num">${a.json_fail_pct}%</td><td class="num">${a.reloads}</td></tr>`:`<tr><td>${w}</td><td colspan="10" class="small">no calls</td></tr>`}));
+  const cp=s.claude_plan;
+  if(cp){const e=cp.estimate||{}, w=cp.week, pv=$('cpPct')?$('cpPct').value:'', pd=$('cpDay')?+$('cpDay').value:(cp.reset_weekday==null?-1:cp.reset_weekday), ph=$('cpHour')?+$('cpHour').value:cp.reset_hour, DN=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+    const usd=v=>'$'+(v||0).toFixed(2), mt=n=>n>=1e6?(n/1e6).toFixed(1)+'M':k(n);
+    const est=e.pct_now!=null?`<div style="margin-top:4px">Estimated <b style="color:var(${e.pct_now>=80?'--err':e.pct_now>=60?'--sus':'--ok'})">${e.pct_now}%</b> used now ${bar(Math.min(100,Math.round(e.pct_now)),e.pct_now>=80?'--err':'--acc')} · you entered ${e.mark_pct}% at ${when(e.mark_at)} · pace ~${e.rate_pct_per_day}%/day${e.pct_at_reset!=null?` · ~<b>${e.pct_at_reset}%</b> by the reset`:''}${e.hits_100_at&&(!cp.reset_at||e.hits_100_at<cp.reset_at)?` · <b style="color:var(--err)">runs out ${when(e.hits_100_at)}</b>`:''}</div>`
+      :`<div class="small" style="margin-top:4px">${esc(e.note||'Enter the % from claude.ai → Settings → Usage to see an estimate and when you\'d hit 100%.')}</div>`;
+    h+=sec('Claude plan (all models)',`<div class="ev info" style="padding:8px 12px">
+      <div>Plan % now (claude.ai → Settings → Usage, weekly "all models"): <input id="cpPct" type="number" min="0" max="100" step="1" value="${esc(pv)}" style="width:64px">
+      · weekly reset <select id="cpDay"><option value="-1">not set (rolling 7 days)</option>${DN.map((d,i)=>`<option value="${i}"${pd===i?' selected':''}>${d}</option>`).join('')}</select>
+      <select id="cpHour">${[...Array(24).keys()].map(x=>`<option value="${x}"${ph===x?' selected':''}>${String(x).padStart(2,'0')}:00</option>`).join('')}</select>
+      <button class="act" id="cpSave">save</button> <span id="cpMsg" class="small"></span></div>
+      <div style="margin-top:6px">${cp.reset_at?`Week ${when(cp.week_start)} → reset ${when(cp.reset_at)}`:'Last 7 days'}: <b>${w.msgs}</b> replies · <b>${mt(w.tokens)}</b> tokens (${mt(w.cr)} re-read, ${mt(w.cw)} written to cache, ${mt(w.inp)} new in, ${mt(w.out)} out) · <b>~${usd(w.usd)}</b> API-equivalent · today ~${usd(cp.today.usd)} · sub-agents ${cp.subagents_pct}%</div>${est}
+      <div class="small" style="color:var(--mute);margin-top:4px">${esc(cp.note)} Computers: ${Object.entries(cp.hosts||{}).map(([h2,t2])=>`${esc(h2)} (last ${when(t2)})`).join(', ')||'none yet'}.${cp.last_error?' Error: '+esc(cp.last_error):''}</div></div>`)
+      +tbl(['Model','#Replies','#Tokens','#Re-read','#Out','#API-eq. $','#Share'],cp.by_model.map(x=>`<tr><td>${esc(x.name)}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.tokens)}</td><td class="num">${mt(x.cr)}</td><td class="num">${mt(x.out)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct)}</td></tr>`))
+      +tbl(['Biggest sessions this week','Where','Models','#Replies','#Avg context','#API-eq. $','#Share','Active'],cp.sessions.map(x=>`<tr><td>${esc(x.project)} <span class="small" style="color:var(--mute)">${esc(x.session)}</span></td><td class="small">${esc(x.source)} · ${esc(x.host)}</td><td class="small">${esc(x.models.join(', '))}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.avg_context)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct,x.share_pct>=25?'--sus':'--acc')}</td><td class="small">${when(x.first)} → ${when(x.last)}</td></tr>`))
+      +tbl(['Where','#Replies','#Tokens','#API-eq. $','#Share'],cp.by_source.map(x=>`<tr><td>${esc(x.name)}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.tokens)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct)}</td></tr>`))
+      +tbl(['Project','#Replies','#Tokens','#API-eq. $','#Share'],cp.by_project.map(x=>`<tr><td>${esc(x.name)}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.tokens)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct)}</td></tr>`))
+      +tbl(['Day','#Replies','#Tokens','#Re-read','#API-eq. $','By model'],cp.days.slice().reverse().map(d=>`<tr><td>${esc(d.day)}</td><td class="num">${d.msgs}</td><td class="num">${mt(d.tokens)}</td><td class="num">${mt(d.cr)}</td><td class="num">${usd(d.usd)}</td><td class="small">${Object.entries(d.by_model).map(([m2,v])=>`${esc(m2)} ${usd(v)}`).join(' · ')}</td></tr>`));}
   const ov=s.overview||[], cl=s.claude;
   if(ov.length) h+=sec('AI usage overview',tbl(['Who','#Calls today','#Tokens today','#Tokens 7d','#Est. $ today','#Est. $ 7d'],ov.map(o=>`<tr><td>${esc(o.who)}</td><td class="num">${o.calls_today}</td><td class="num">${k(o.today)}</td><td class="num">${k(o.d7)}</td><td class="num">${o.usd_today==null?'—':'$'+o.usd_today.toFixed(3)}</td><td class="num">${o.usd_7d==null?'—':'$'+o.usd_7d.toFixed(3)}</td></tr>`))+`<p class="small" style="color:var(--mute)">Local = free (your GPU). Cloud $ = estimate from Ollama prices. Claude = tokens the connector sent to Claude (no $ — plan usage isn't available by API).</p>`);
   if(cl){h+=sec('Claude usage (via the connector)',`<div class="ev info" style="padding:8px 12px"><div>Today <b>${cl.today.calls}</b> calls · <b>~${k(cl.today.tokens)}</b> tokens · 7d ${cl.d7.calls} calls · ~${k(cl.d7.tokens)} tokens (avg ~${k(cl.d7.avg_tokens)}/call) · 14d ~${k(cl.d14.tokens)}</div><div class="small" style="color:var(--mute);margin-top:4px">${esc(cl.note)}</div></div>`)
@@ -3337,6 +3369,7 @@ async function loadHealth(){
     tbl(['Last seen','Level','Source','What','#Times','Message'],s.events.map(e=>`<tr><td class="small">${when(e.last_at)}</td><td><span class="chip" style="border-color:var(${LV[e.level]||'--mute'});color:var(${LV[e.level]||'--mute'})">${esc(e.level)}</span></td><td>${esc(e.source)}</td><td class="small">${esc(e.kind)}</td><td class="num">${e.n}</td><td class="small" style="white-space:pre-wrap;word-break:break-word">${esc(e.message.slice(0,600))}</td></tr>`)));
   $('hlBody').innerHTML=h;
   $('hlRefresh').onclick=()=>{window._hlForce=true;refresh(null,true)};
+  if($('cpSave'))$('cpSave').onclick=async()=>{const r=await getJ('/api/claude_plan/mark?'+new URLSearchParams({pct:$('cpPct').value,reset_weekday:$('cpDay').value,reset_hour:$('cpHour').value}));$('cpMsg').textContent=r.error||'saved';if(!r.error){$('cpPct').value='';window._hlForce=true;setTimeout(()=>refresh(null,true),300)}};
 }
 function chg(cur,prev){
   if(prev==null)return '<span class="chg">—</span>';
@@ -3832,6 +3865,10 @@ def main():
     AIJOBS = aws_local.Jobs(LLM, store)
     global HEALTH, DRAIN, PREFS, PICKER
     HEALTH = aws_health.Health(store, cfg, db)
+    global PLAN
+    PLAN = aws_claude_plan.Plan(store, HERE)
+    PLAN.start(log=lambda m: HEALTH.event("warning", "claude_plan", "scan", m))
+    HEALTH.plan = PLAN
     PREFS = aws_prefs.Prefs(store, cfg)
     global TASKS
     TASKS = aws_tasks.open_db(HERE, cfg)

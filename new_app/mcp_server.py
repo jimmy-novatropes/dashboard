@@ -3133,5 +3133,15 @@ def system_health() -> str:
         return f"The dashboard doesn't have the Health page yet (HTTP {ex.code}) - pull and restart it on the tower."
 
 
+CLAUDE_PLAN_PUSH = os.environ.get("AWS_ERROR_FEED_PLAN_PUSH", "1") != "0"   # send this computer's Claude session-log
+                                                                             # usage to the dashboard (Health -> Claude plan)
+
 if __name__ == "__main__":
+    if CLAUDE_PLAN_PUSH:
+        try:
+            sys.path.insert(0, HERE)
+            import aws_claude_plan
+            aws_claude_plan.start_pusher(HERE, api_post)
+        except Exception:
+            pass
     mcp.run()
