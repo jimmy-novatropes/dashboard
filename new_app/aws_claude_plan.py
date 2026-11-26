@@ -27,6 +27,7 @@ import time
 # ------------------------------------------------------------------ settings
 LOG_ROOTS = [                         # folders searched (recursively) for session logs (*.jsonl)
     "~/.claude/projects",                                  # Claude Code (CLI, IDE, claude_panes)
+    "~/.claude-alt/projects",                              # Claude Code, second-account profile (CLAUDE_CONFIG_DIR)
     "$APPDATA/Claude/local-agent-mode-sessions",          # Cowork (desktop app) local sessions
     "$APPDATA/Claude/claude-code-sessions",               # Claude Code inside the desktop app
     "~/Library/Application Support/Claude/local-agent-mode-sessions",   # (Mac)

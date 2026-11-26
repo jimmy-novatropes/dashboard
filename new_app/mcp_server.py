@@ -95,6 +95,9 @@ gpt-oss when on), so let it do the reading:
   function). The tower gathers status, patterns, examples, preceding lines, code and runs, and answers
   with evidence ids. Prefer it to chaining investigate / get_log_lines / get_line_context; use those
   (and fix_brief) to verify, when ask_tower says data is missing, or right before editing code.
+- Client emails / meetings (what did X ask, what was agreed, status with a client) -> project_context(client,
+  question): the tower reads that client's archived mail + meeting transcripts and answers with file names.
+  Never read a repo's _context folder yourself; context_file(client, name) for exact wording.
 - Web research needing several pages (comparing tools / vendors, docs, pricing, how-tos, recent changes)
   -> research(question): the tower searches, reads the pages and returns a cited report. Use your own
   web search only for one quick fact or to check a claim from the report.
@@ -498,7 +501,7 @@ def digested(what):
 TOOLS_MODE = os.environ.get("AWS_ERROR_FEED_TOOLS", "core").strip().lower()
 CORE = {"morning_brief", "ask_tower", "research", "code_change", "clients_status", "investigate", "fix_brief",
         "list_error_patterns", "get_log_lines", "get_line_context", "find_code", "local_read", "local_run",
-        "tasks_list", "review_change", "personal_add", "personal_list", "new_repo"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
+        "tasks_list", "review_change", "personal_add", "personal_list", "new_repo", "project_context"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
 CORE |= {x.strip() for x in os.environ.get("AWS_ERROR_FEED_EXTRA_TOOLS", "").split(",") if x.strip()}
 REGISTRY, EXPOSED = {}, set()
 
@@ -506,7 +509,7 @@ REGISTRY, EXPOSED = {}, set()
 # Tools that change something (files, tasks, notes, mutes, settings) or run commands. Every other tool only
 # reads, and is marked read-only so Claude can group them and you can set "Always allow" once for all of them.
 WRITE_TOOLS = {"new_repo", "code_change", "local_draft_change", "local_run", "more_tools", "tasks_add", "tasks_update",
-               "personal_add", "personal_update",
+               "personal_add", "personal_update", "context_move", "context_purge", "context_run",
                "add_note", "mute_pattern", "unmute_pattern", "switch_model", "project_priority",
                "rescan_infrastructure", "load_history", "triage_feedback", "triage_eval", "sweep_bug_class"}
 
@@ -1418,6 +1421,99 @@ def _client_section(text, profile):
     return text
 
 
+CTX_WAIT = 150                   # project_context: seconds to wait for the tower's answer
+
+
+@tool()
+@guard
+def project_context(client: str, question: str = "", refresh: bool = False, job_id: str = "") -> str:
+    """Ask about a client's emails and meetings: the tower's model reads that client's archive (every mail thread and
+    meeting transcript, kept in the repo's git-ignored _context folder, plus a running SUMMARY.md) and returns a short
+    answer citing file names and dates. Use this instead of Gmail / Fireflies tools for client history.
+    refresh=True archives the latest mail first (slower). Exact wording: more_tools("context_file")."""
+    if job_id:
+        j = _wait_job(job_id, CTX_WAIT)
+        meta = {}
+    else:
+        r = api("/api/context/ask", client=client, question=question, refresh=1 if refresh else "")
+        if r.get("error"):
+            return r["error"]
+        meta = r
+        j = _wait_job(r["id"], CTX_WAIT)
+    if j.get("status") == "running":
+        return f"Still reading - call project_context(client={client!r}, job_id={j.get('id') or meta.get('id')!r})."
+    if j.get("error") or not j.get("answer"):
+        return f"The tower couldn't answer: {j.get('error') or 'no answer'}"
+    head = (f"{client} archive as of {meta.get('as_of')} ({meta.get('items')} items; read: "
+            f"{', '.join(meta.get('files', [])[:8])}{'…' if len(meta.get('files', [])) > 8 else ''})" if meta else client)
+    stale = f"\n(Client brief may be stale: {meta['stale']})" if meta.get("stale") else ""
+    return finish([head + stale, j["answer"],
+                   "Tower's model summary - check the cited file (more_tools('context_file')) before acting on a date or commitment."])
+
+
+@tool()
+@guard
+def context_status() -> str:
+    """Client mail + meeting archive: per client counts and newest item, unsorted count, backfill, last run, errors."""
+    s = api("/api/context/status")
+    if s.get("error"):
+        return s["error"]
+    lr = s.get("last_run") or {}
+    out = [f"Archive {'on' if s['enabled'] else 'off'}{' - running: ' + s['progress'] if s['busy'] else ''}; backfill "
+           f"{'done' if s.get('backfill_done') else 'not done'}; last run {t(lr.get('at'))} "
+           f"({lr.get('emails', 0)} threads, {lr.get('meetings', 0)} meetings); {s['rules']} rules"
+           + (f"; error: {s['last_error']}" if s.get("last_error") else "")]
+    for c in s["clients"]:
+        out.append(f"- {c['client']}: {c['emails']} threads, {c['meetings']} meetings, newest {t(c['newest'])}"
+                   + (f", brief stale ({c['summary_stale']})" if c.get("summary_stale") else ""))
+    return finish(out)
+
+
+@tool()
+@guard
+def context_unsorted(limit: int = 20) -> str:
+    """Archived mail / meetings that couldn't be matched to exactly one client (id, subject, people, why)."""
+    r = api("/api/context/unsorted", limit=limit)
+    rows = [f"- {x['id']} | {t(x['last'])} | {x['kind']} | {x['subject'][:80]} | {x['people'][:100]} | {x['why']}"
+            for x in r.get("items", [])]
+    return finish([f"{len(rows)} unsorted (move: more_tools('context_move', ...)); clients: {', '.join(r.get('clients', []))}"] + rows)
+
+
+@tool()
+@guard
+def context_move(id: str, client: str, learn: bool = True) -> str:
+    """File an archived item under a client (moves the file, rebuilds the brief). learn=True also teaches a rule
+    (the sender's domain, or the address for gmail.com etc.) so the same people are filed automatically."""
+    r = api("/api/context/move", id=id, client=client, learn=1 if learn else 0)
+    return r.get("error") or f"Moved to {client}" + (f"; learned: {', '.join(r['learned'])}" if r.get("learned") else "")
+
+
+@tool()
+@guard
+def context_file(client: str, name: str, max_chars: int = 12000) -> str:
+    """One archived file (exact wording): name = a file name from project_context's answer, or SUMMARY.md."""
+    r = api("/api/context/file", client=client, name=name, max_chars=max_chars)
+    if r.get("error"):
+        return r["error"]
+    return r["text"] + (f"\n… cut at {max_chars} of {r['chars']} chars (raise max_chars)" if r.get("cut") else "")
+
+
+@tool()
+@guard
+def context_purge(client: str, confirm: str = "") -> str:
+    """Delete one client's whole archive (mail, meetings, attachments, brief, learned rules). confirm = the client name."""
+    r = api("/api/context/purge", client=client, confirm=confirm)
+    return r.get("error") or f"Deleted {r['deleted_items']} archived items for {client}. {r.get('note', '')}"
+
+
+@tool()
+@guard
+def context_run(hours: float = 0) -> str:
+    """Archive new mail + meetings now (default: since the last run; hours= to look further back)."""
+    r = api("/api/context/run", hours=hours or "")
+    return r.get("error") or "Started - check context_status in a minute."
+
+
 @tool()
 @guard
 def ask_tower(question: str, profile: str = "", function: str = "", hours: float = 24, job_id: str = "") -> str:
@@ -1863,7 +1959,7 @@ def did_my_fix_work(function: str, profile: str = "", window_hours: float = 24,
 import fnmatch
 import re as _re
 
-SKIP_DIRS = {"graphify-out", "_graphify", ".git", "node_modules", "venv", ".venv", "env", "__pycache__", ".idea", ".vscode", "dist", "build",
+SKIP_DIRS = {"_context", "_context_unsorted", "_context_clients", "graphify-out", "_graphify", ".git", "node_modules", "venv", ".venv", "env", "__pycache__", ".idea", ".vscode", "dist", "build",
              ".serverless", "site-packages", ".pytest_cache", ".mypy_cache", "archive", "coverage", ".next"}
 # never sent anywhere: secrets, keys, credentials, local databases
 DENY = _re.compile(r"(^\.env|secret|credential|password|\.pem$|\.key$|\.pfx$|\.p12$|id_rsa|\.db$|\.sqlite|"

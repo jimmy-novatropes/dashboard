@@ -82,6 +82,7 @@ import aws_brief  # noqa: E402  (daily morning brief written by the tower's mode
 import aws_updates  # noqa: E402  (weekly client update email drafts -> proposed tasks)
 import aws_quality  # noqa: E402  (triage outcomes + eval, diff review, bug-class sweep, bad-deploy alerts)
 import aws_personal  # noqa: E402  (personal tasks + background Ollama research, personal.db)
+import aws_context  # noqa: E402  (client mail + meeting archive in each repo's _context folder)
 import aws_claude_plan  # noqa: E402  (Claude plan usage, all models: session logs on tower + laptop)
 import aws_research  # noqa: E402  (web research: Ollama web search + fetch, cloud model writes a cited report)
 DAY_MS = 86_400_000
@@ -2250,6 +2251,7 @@ TRIAGE = None
 QUALITY = None
 HEALTH = None
 PLAN = None           # Claude plan usage (aws_claude_plan)
+CONTEXT = None        # client mail + meeting archive (aws_context)
 DRAIN = None
 PREFS = None
 PICKER = None
@@ -2470,6 +2472,43 @@ def make_handler(store, workers, cfg):
                 return self.json({"digest": dg, "text": digest_text(dg)})
             self.send(404, "not found", "text/plain")
 
+        def context_get(self, path, q):
+            if not CONTEXT:
+                return self.json({"error": "context archive not loaded"})
+            c = CONTEXT
+            if path == "/api/context/status":
+                return self.json(c.status())
+            if path == "/api/context/unsorted":
+                return self.json({"items": c.unsorted(int(q.get("limit") or 50)), "clients": c.clients()})
+            if path == "/api/context/move":
+                return self.json(c.move(q.get("id", ""), q.get("client", ""), q.get("learn", "1") != "0"))
+            if path == "/api/context/purge":
+                return self.json(c.purge(q.get("client", ""), q.get("confirm", "")))
+            if path == "/api/context/file":
+                return self.json(c.read_file(q.get("client", ""), q.get("name", ""), int(q.get("max_chars") or 20000)))
+            if path == "/api/context/run":
+                if c.busy:
+                    return self.json({"error": "already running: " + c.progress})
+                hours = float(q["hours"]) if q.get("hours") else None
+                threading.Thread(target=c.run_now, args=(hours,), daemon=True).start()
+                return self.json({"started": True})
+            if path == "/api/context/ask":
+                client, question = q.get("client", ""), q.get("question", "").strip()
+                if client not in c.clients():
+                    return self.json({"error": f"unknown client {client!r}; known: {', '.join(c.clients())}"})
+                if q.get("refresh") and not c.busy:
+                    c.run_now()
+                docs, meta = c.ask_docs(client, question)
+                if not docs:
+                    return self.json({"error": f"nothing archived for {client} yet", **meta})
+                if not LLM.ready:
+                    return self.json({"error": "model not available", **meta})
+                instr = (f"Client: {client}. Answer from these archived client emails and meetings (archive as of "
+                         f"{meta['as_of']}). Cite the file name after every fact and give dates. If the answer is not "
+                         f"in them, say so plainly. Short.\n\n{question or 'Current status, open asks and next steps.'}")
+                return self.json({"id": AIJOBS.start_docs(instr, docs, "read"), **meta})
+            return self.send(404, "not found", "text/plain")
+
         def tasks_get(self, path, q):
             if not TASKS:
                 return self.json({"error": "tasks.db is not open"})
@@ -2670,6 +2709,8 @@ def make_handler(store, workers, cfg):
                     threading.Thread(target=BRIEF.make, daemon=True).start()
                     return self.json({"started": True, **BRIEF.latest(), "busy": True})
                 return self.json(BRIEF.latest())
+            if u.path.startswith("/api/context/"):
+                return self.context_get(u.path, q)
             if u.path == "/api/claude_plan/mark":
                 if not PLAN:
                     return self.json({"error": "claude plan not loaded"})
@@ -3336,6 +3377,13 @@ async function loadHealth(){
       +tbl(['Where','#Replies','#Tokens','#API-eq. $','#Share'],cp.by_source.map(x=>`<tr><td>${esc(x.name)}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.tokens)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct)}</td></tr>`))
       +tbl(['Project','#Replies','#Tokens','#API-eq. $','#Share'],cp.by_project.map(x=>`<tr><td>${esc(x.name)}</td><td class="num">${x.msgs}</td><td class="num">${mt(x.tokens)}</td><td class="num">${usd(x.usd)}</td><td class="num">${bar(x.share_pct)}</td></tr>`))
       +tbl(['Day','#Replies','#Tokens','#Re-read','#API-eq. $','By model'],cp.days.slice().reverse().map(d=>`<tr><td>${esc(d.day)}</td><td class="num">${d.msgs}</td><td class="num">${mt(d.tokens)}</td><td class="num">${mt(d.cr)}</td><td class="num">${usd(d.usd)}</td><td class="small">${Object.entries(d.by_model).map(([m2,v])=>`${esc(m2)} ${usd(v)}`).join(' · ')}</td></tr>`));}
+  try{const cx=await getJ('/api/context/status'), cu=await getJ('/api/context/unsorted?limit=30');
+    if(!cx.error){const lr=cx.last_run||{};
+      h+=sec('Client context archive (mail + meetings)',`<div class="ev info" style="padding:8px 12px"><div>${cx.enabled?'On':'<b>Off</b> (needs intake on)'} · ${cx.busy?'<b>running</b> '+esc(cx.progress||''):'idle'} · backfill ${cx.backfill_done?'done ('+esc(cx.backfill_done)+' days)':'not done yet'} · last run ${lr.at?when(lr.at)+` (${lr.emails} threads, ${lr.meetings} meetings)`:'—'} · ${cx.rules} matching rules <button class="act" id="cxRun">run now</button></div>
+        <div class="small" style="color:var(--mute);margin-top:4px">Files: &lt;client repo&gt;\\_context (git-ignored) under ${esc(cx.root)}. Claude asks the tower (project_context) instead of reading them.${cx.last_error?' <span style="color:var(--err)">Error: '+esc(cx.last_error)+'</span>':''}</div></div>`)
+      +tbl(['Client','#Email threads','#Meetings','Newest','Brief'],(cx.clients||[]).map(x=>`<tr><td>${esc(x.client)}</td><td class="num">${x.emails}</td><td class="num">${x.meetings}</td><td class="small">${when(x.newest)}</td><td class="small">${x.client==='(unsorted)'?'—':(x.summary_stale?'<span style="color:var(--sus)">stale: '+esc(x.summary_stale)+'</span>':'ok')}</td></tr>`))
+      +((cu.items||[]).length?`<p class="small" style="margin-top:8px"><b>Unsorted</b> — pick the client and move; it learns the sender's domain (or address, for gmail.com etc.) for next time.</p>`
+        +tbl(['When','Kind','Subject','People','Why unsorted','Move to'],cu.items.map(x=>`<tr><td class="small">${when(x.last)}</td><td>${esc(x.kind)}</td><td>${esc(x.subject)}</td><td class="small">${esc((x.people||'').slice(0,120))}</td><td class="small">${esc(x.why)}</td><td><select class="cxSel" data-id="${esc(x.id)}"><option value="">—</option>${(cu.clients||[]).map(c=>`<option>${esc(c)}</option>`).join('')}</select> <button class="act cxMove" data-id="${esc(x.id)}">move</button></td></tr>`)):'');}}catch(e){}
   const ov=s.overview||[], cl=s.claude;
   if(ov.length) h+=sec('AI usage overview',tbl(['Who','#Calls today','#Tokens today','#Tokens 7d','#Est. $ today','#Est. $ 7d'],ov.map(o=>`<tr><td>${esc(o.who)}</td><td class="num">${o.calls_today}</td><td class="num">${k(o.today)}</td><td class="num">${k(o.d7)}</td><td class="num">${o.usd_today==null?'—':'$'+o.usd_today.toFixed(3)}</td><td class="num">${o.usd_7d==null?'—':'$'+o.usd_7d.toFixed(3)}</td></tr>`))+`<p class="small" style="color:var(--mute)">Local = free (your GPU). Cloud $ = estimate from Ollama prices. Claude = tokens the connector sent to Claude (no $ — plan usage isn't available by API).</p>`);
   if(cl){h+=sec('Claude usage (via the connector)',`<div class="ev info" style="padding:8px 12px"><div>Today <b>${cl.today.calls}</b> calls · <b>~${k(cl.today.tokens)}</b> tokens · 7d ${cl.d7.calls} calls · ~${k(cl.d7.tokens)} tokens (avg ~${k(cl.d7.avg_tokens)}/call) · 14d ~${k(cl.d14.tokens)}</div><div class="small" style="color:var(--mute);margin-top:4px">${esc(cl.note)}</div></div>`)
@@ -3369,6 +3417,8 @@ async function loadHealth(){
     tbl(['Last seen','Level','Source','What','#Times','Message'],s.events.map(e=>`<tr><td class="small">${when(e.last_at)}</td><td><span class="chip" style="border-color:var(${LV[e.level]||'--mute'});color:var(${LV[e.level]||'--mute'})">${esc(e.level)}</span></td><td>${esc(e.source)}</td><td class="small">${esc(e.kind)}</td><td class="num">${e.n}</td><td class="small" style="white-space:pre-wrap;word-break:break-word">${esc(e.message.slice(0,600))}</td></tr>`)));
   $('hlBody').innerHTML=h;
   $('hlRefresh').onclick=()=>{window._hlForce=true;refresh(null,true)};
+  if($('cxRun'))$('cxRun').onclick=async()=>{const r=await getJ('/api/context/run');$('cxRun').textContent=r.error||'started';};
+  document.querySelectorAll('.cxMove').forEach(btn=>btn.onclick=async()=>{const sel=document.querySelector(`.cxSel[data-id="${btn.dataset.id}"]`);if(!sel||!sel.value)return;btn.textContent='moving…';const r=await getJ('/api/context/move?'+new URLSearchParams({id:btn.dataset.id,client:sel.value}));btn.textContent=r.error?'error':'moved';if(r.error){btn.title=r.error;sel.title=r.error;}window._hlForce=true;setTimeout(()=>refresh(null,true),300)});
   if($('cpSave'))$('cpSave').onclick=async()=>{const r=await getJ('/api/claude_plan/mark?'+new URLSearchParams({pct:$('cpPct').value,reset_weekday:$('cpDay').value,reset_hour:$('cpHour').value}));$('cpMsg').textContent=r.error||'saved';if(!r.error){$('cpPct').value='';window._hlForce=true;setTimeout(()=>refresh(null,true),300)}};
 }
 function chg(cur,prev){
@@ -3881,6 +3931,10 @@ def main():
     global INTAKE
     INTAKE = aws_intake.Intake(LLM, TASKS, cfg, HERE, lambda: sorted({w.profile for w in workers}))
     INTAKE.start()
+    global CONTEXT
+    CONTEXT = aws_context.Archive(LLM, cfg, HERE, lambda: sorted({w.profile for w in workers}), print, HEALTH.event)
+    CONTEXT.start()
+    print(f"Client context archive: {'on' if CONTEXT.enabled else 'off'} -> {CONTEXT.root}")
     global PRCLOSE
     PRCLOSE = aws_prclose.PRClose(TASKS, os.path.dirname(os.path.dirname(HERE)), print)
     PRCLOSE.start()

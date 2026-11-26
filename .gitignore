@@ -16,3 +16,5 @@ upgrade_results.json
 backup_ai/xterm/
 claude_plan_state*.json
 claude_plan_state*.json.tmp
+_backups/
+context.db*

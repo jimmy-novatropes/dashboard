@@ -63,6 +63,15 @@
   (`/api/claude_plan/push`). Weighted with API prices ("API-equivalent $"). Plan % typed from claude.ai calibrates it
   and projects when the weekly limit runs out. claude.ai chats / cloud sessions aren't on disk. Settings at the top of the file.
 
+## Client mail + meeting archive (new_app/aws_context.py)
+- Tower only: every client email thread and Fireflies meeting (summary + full transcript) is copied, one file per
+  thread / meeting, into `<client repo>\_context\` (self-gitignored), plus a running `SUMMARY.md` per client.
+  Unmatched items go to `Openflow Repos\_context_unsorted\`. Matching: rules (config `context.clients` + learned
+  from moves) -> cloud model when sure -> unsorted. Hourly incremental run, one-time backfill (`BACKFILL_DAYS`).
+- Client history questions -> `project_context(client, question)`. Never read `_context` folders directly (denied in
+  settings by setup_token_savers.py); exact wording -> `context_file`. Unsorted -> `context_unsorted` / `context_move`
+  or the Health tab. Delete a client's archive -> `context_purge(client, confirm=client)`.
+
 ## Rules
 - Keep `old_app` and `new_app` in sync for shared fixes; they differ only in port (8765/8766), the local
   model default (off/on), `mcp_server.py` default URL and `install_autostart.ps1`.
