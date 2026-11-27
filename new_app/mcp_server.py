@@ -1464,7 +1464,8 @@ def context_status() -> str:
     out = [f"Archive {'on' if s['enabled'] else 'off'}{' - running: ' + s['progress'] if s['busy'] else ''}; backfill "
            f"{'done' if s.get('backfill_done') else 'not done'}; last run {t(lr.get('at'))} "
            f"({lr.get('emails', 0)} threads, {lr.get('meetings', 0)} meetings); {s['rules']} rules"
-           + (f"; error: {s['last_error']}" if s.get("last_error") else "")]
+           + (f"; error: {s['last_error']}" if s.get("last_error") else "")
+           + (f"; {s['skipped_threads']} Gmail thread(s) unreadable, e.g. {s['skipped_last'][-1]}" if s.get("skipped_threads") else "")]
     for c in s["clients"]:
         out.append(f"- {c['client']}: {c['emails']} threads, {c['meetings']} meetings, newest {t(c['newest'])}"
                    + (f", brief stale ({c['summary_stale']})" if c.get("summary_stale") else ""))

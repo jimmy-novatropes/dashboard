@@ -109,6 +109,7 @@ class Archive(threading.Thread):
         self.db.commit()
         self._seed_rules()
         self.busy, self.last_error, self.progress = False, None, ""
+        self.skipped = []            # Gmail threads that couldn't be read (HTTP status + reason), newest last
         self.on_mail = None          # f(key, client) after a mail thread is archived (drafts: learn from sent replies)
         self.on_meeting = None       # f(key, client, transcript, people) after a meeting is archived (follow-up pack)
         self.after_run = None        # f() after each incremental run (drafts: voice profile upkeep)
@@ -290,8 +291,17 @@ class Archive(threading.Thread):
         done, items = 0, []
         for tid in self._gmail_threads(sess, start, end):
             key = f"gmail-thread:{tid}"
-            r = sess.get(f"{aws_intake.GMAIL_API}/threads/{tid}", params={"format": "full"}, timeout=60)
-            r.raise_for_status()
+            r = None
+            for attempt in range(3):               # rate limits: wait and retry; any other refusal: skip this thread
+                r = sess.get(f"{aws_intake.GMAIL_API}/threads/{tid}", params={"format": "full"}, timeout=60)
+                if r.status_code in (429, 403) and "rate" in (r.text or "").lower() and attempt < 2:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+            if r.status_code != 200:
+                self.skipped.append(f"{tid}: HTTP {r.status_code} {(r.text or '')[:120]}")
+                self.skipped = self.skipped[-50:]
+                continue
             msgs = r.json().get("messages") or []
             if not msgs:
                 continue
@@ -628,7 +638,8 @@ class Archive(threading.Thread):
         return {"enabled": self.enabled, "busy": self.busy, "progress": self.progress, "last_error": self.last_error,
                 "backfill_done": self.meta("backfill_done"), "last_run": json.loads(lr) if lr else None,
                 "root": self.root, "clients": sorted(out.values(), key=lambda x: -x["newest"]),
-                "rules": len(self._q("SELECT 1 FROM rules"))}
+                "rules": len(self._q("SELECT 1 FROM rules")), "skipped_threads": len(self.skipped),
+                "skipped_last": self.skipped[-3:]}
 
     def unsorted(self, limit=50):
         return [{"id": r[0], "kind": r[1], "why": r[2], "last": r[3], "subject": r[4], "people": r[5]}
