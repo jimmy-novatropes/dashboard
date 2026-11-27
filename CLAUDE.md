@@ -72,6 +72,20 @@
   settings by setup_token_savers.py); exact wording -> `context_file`. Unsorted -> `context_unsorted` / `context_move`
   or the Health tab. Delete a client's archive -> `context_purge(client, confirm=client)`.
 
+## Client drafts + history check (new_app/aws_drafts.py)
+- Before asking a client questions, drafting to them, or starting a new feature for them: `history_check(client, text)`.
+  It returns what the client ALREADY ANSWERED (exact quote + file), CONFLICTS with what they said, and the REAL GAPS.
+  Only real gaps go to the client; conflicts go to the user first.
+- Client messages: `draft_message(client, intent | text, channel, thread_id)` - written in the user's tone from his past
+  emails, history-checked; email -> Gmail draft (never sent), Slack -> dashboard Drafts tab to copy. Never send.
+- Intake reply drafts go through the same check automatically.
+- Voice: drafts follow `new_app/voice.md` (built by the tower from the user's sent mail, rebuilt weekly and after 8
+  edits; edits on the Drafts tab and replies sent from Gmail after a draft are learned). `voice_profile()` shows it.
+- Meeting follow-up: after each client meeting (Fireflies, <48 h old) the tower adds the user's action items as
+  proposed tasks and drafts a notes email to the attendees (Gmail draft).
+- Client chats start with `client_status(client)`: the daily STATUS.md (asked/owed, waiting on client, built but not
+  deployed, deploy problems, next step) instead of re-reading old docs.
+
 ## Rules
 - Keep `old_app` and `new_app` in sync for shared fixes; they differ only in port (8765/8766), the local
   model default (off/on), `mcp_server.py` default URL and `install_autostart.ps1`.

@@ -6,7 +6,9 @@ setup_token_savers.py - cheap token savers for Claude Code (Windows). Safe to re
      search/read-heavy work: only its short summary comes back to the main thread.
   3. Adds the read_shunt.py hook: whole-file Reads over its MIN_LINES go to your
      local Ollama model for an outline + summary first (settings live in read_shunt.py).
-  4. Lists the MCP servers Claude Code loads, so you can drop the ones you don't use
+  4. Blocks Claude from reading the client mail / meeting archive (_context folders): the tower reads it
+     (project_context) - permissions.deny in settings.json.
+  5. Lists the MCP servers Claude Code loads, so you can drop the ones you don't use
      (set REMOVE_MCP_SERVERS below and re-run).
 
 settings.json is backed up before any change. Run:  python setup_token_savers.py
@@ -15,6 +17,10 @@ from pathlib import Path
 
 # ============================ SETTINGS ============================
 CLAUDE_DIR = Path.home() / ".claude"
+EXTRA_CLAUDE_DIRS = [Path.home() / ".claude-alt"]   # second-account profile (CLAUDE_CONFIG_DIR); skipped if missing
+
+DENY_CONTEXT = True                 # never let Claude Code read the client mail / meeting archive itself
+DENY_RULES = ["Read(**/_context/**)", "Read(**/_context_unsorted/**)", "Read(**/_context_clients/**)"]
 
 SET_THINKING_CAP = True
 MAX_THINKING_TOKENS = 8000          # lower = cheaper; raise for hard debugging (or use /effort per session)
@@ -46,8 +52,9 @@ def log(msg):
     print(f"[token-savers] {msg}")
 
 
-def update_settings():
-    path = CLAUDE_DIR / "settings.json"
+def update_settings(claude_dir=None):
+    claude_dir = claude_dir or CLAUDE_DIR
+    path = claude_dir / "settings.json"
     data = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8") or "{}")
@@ -76,7 +83,17 @@ def update_settings():
     if not data["hooks"]:
         del data["hooks"]
 
-    CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
+    deny = data.setdefault("permissions", {}).setdefault("deny", [])
+    deny[:] = [r for r in deny if r not in DENY_RULES]
+    if DENY_CONTEXT:
+        deny += DENY_RULES
+        log(f"deny rules for the _context archive added ({path})")
+    if not deny:
+        del data["permissions"]["deny"]
+    if not data["permissions"]:
+        del data["permissions"]
+
+    claude_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
@@ -126,6 +143,9 @@ def mcp_servers():
 
 def main():
     update_settings()
+    for d in EXTRA_CLAUDE_DIRS:
+        if d.exists():
+            update_settings(d)
     if ADD_HAIKU_SUBAGENT:
         add_subagent()
     if LIST_MCP_SERVERS or REMOVE_MCP_SERVERS:

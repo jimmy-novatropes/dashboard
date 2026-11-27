@@ -98,6 +98,8 @@ gpt-oss when on), so let it do the reading:
 - Client emails / meetings (what did X ask, what was agreed, status with a client) -> project_context(client,
   question): the tower reads that client's archived mail + meeting transcripts and answers with file names.
   Never read a repo's _context folder yourself; context_file(client, name) for exact wording.
+- Before asking a client questions, drafting to a client, or starting a new feature for one -> history_check(
+  client, text): only REAL GAPS go to the client. Client messages -> draft_message (Gmail draft / Drafts tab, never sent).
 - Web research needing several pages (comparing tools / vendors, docs, pricing, how-tos, recent changes)
   -> research(question): the tower searches, reads the pages and returns a cited report. Use your own
   web search only for one quick fact or to check a claim from the report.
@@ -501,7 +503,7 @@ def digested(what):
 TOOLS_MODE = os.environ.get("AWS_ERROR_FEED_TOOLS", "core").strip().lower()
 CORE = {"morning_brief", "ask_tower", "research", "code_change", "clients_status", "investigate", "fix_brief",
         "list_error_patterns", "get_log_lines", "get_line_context", "find_code", "local_read", "local_run",
-        "tasks_list", "review_change", "personal_add", "personal_list", "new_repo", "project_context"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
+        "tasks_list", "review_change", "personal_add", "personal_list", "new_repo", "project_context", "history_check", "draft_message", "client_status"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
 CORE |= {x.strip() for x in os.environ.get("AWS_ERROR_FEED_EXTRA_TOOLS", "").split(",") if x.strip()}
 REGISTRY, EXPOSED = {}, set()
 
@@ -509,7 +511,7 @@ REGISTRY, EXPOSED = {}, set()
 # Tools that change something (files, tasks, notes, mutes, settings) or run commands. Every other tool only
 # reads, and is marked read-only so Claude can group them and you can set "Always allow" once for all of them.
 WRITE_TOOLS = {"new_repo", "code_change", "local_draft_change", "local_run", "more_tools", "tasks_add", "tasks_update",
-               "personal_add", "personal_update", "context_move", "context_purge", "context_run",
+               "personal_add", "personal_update", "context_move", "context_purge", "context_run", "draft_message",
                "add_note", "mute_pattern", "unmute_pattern", "switch_model", "project_priority",
                "rescan_infrastructure", "load_history", "triage_feedback", "triage_eval", "sweep_bug_class"}
 
@@ -1500,6 +1502,19 @@ def context_file(client: str, name: str, max_chars: int = 12000) -> str:
 
 @tool()
 @guard
+def client_status(client: str, refresh: bool = False) -> str:
+    """The client's one-page STATUS.md (what they asked / we owe, waiting on them, built but not deployed, deploy
+    problems, next step) - rebuilt daily by the tower from mail, meetings, tasks, deploys and the repo. Read this
+    first in any client chat instead of re-reading old docs. refresh=True rebuilds it now (~1 min)."""
+    if refresh:
+        r = api("/api/context/status_rebuild", client=client)
+        return r.get("error") or "Rebuilding on the tower - call client_status(client) again in a minute."
+    r = api("/api/context/file", client=client, name="STATUS.md", max_chars=8000)
+    return r.get("error") and f"{r['error']} - try client_status(client, refresh=True)" or r["text"]
+
+
+@tool()
+@guard
 def context_purge(client: str, confirm: str = "") -> str:
     """Delete one client's whole archive (mail, meetings, attachments, brief, learned rules). confirm = the client name."""
     r = api("/api/context/purge", client=client, confirm=confirm)
@@ -1512,6 +1527,103 @@ def context_run(hours: float = 0) -> str:
     """Archive new mail + meetings now (default: since the last run; hours= to look further back)."""
     r = api("/api/context/run", hours=hours or "")
     return r.get("error") or "Started - check context_status in a minute."
+
+
+DRAFT_WAIT = 150                 # history_check / draft_message: seconds to wait for the tower
+
+
+@tool()
+@guard
+def history_check(client: str, text: str, job_id: str = "") -> str:
+    """BEFORE asking a client anything, drafting to them, or starting a new feature for them: checks the questions,
+    assumptions and plans in `text` against everything the client already said (archived emails + meetings).
+    Returns ALREADY ANSWERED (file + exact quote), CONFLICTS with history, and the REAL GAPS - only ask about those."""
+    if not job_id:
+        r = api_post("/api/drafts/check", {"client": client, "text": text})
+        if r.get("error"):
+            return r["error"]
+        job_id = r["id"]
+    j = {}
+    for _ in range(int(DRAFT_WAIT / 2)):
+        j = api("/api/drafts/job", id=job_id)
+        if j.get("status") != "running":
+            break
+        time.sleep(2)
+    if j.get("status") == "running":
+        return f"Still checking - call history_check(client={client!r}, text='', job_id={job_id!r})."
+    if j.get("error"):
+        return f"History check failed: {j['error']}"
+    p = j.get("result") or {}
+    if p.get("error"):
+        return p["error"]
+    out = [f"{client}: {p.get('items', 0)} items checked against history as of {p.get('as_of')} "
+           f"({len(p.get('answered', []))} answered, {len(p.get('conflicts', []))} conflicts, {len(p.get('gaps', []))} real gaps)"
+           + (f" - {p['note']}" if p.get("note") else "")]
+    for a in p.get("conflicts", []):
+        out.append(f"CONFLICT: {a['item']} -> history: {a['answer']} [{a['file']}{' ' + a['date'] if a.get('date') else ''}] \"{a['quote']}\"")
+    for a in p.get("answered", []):
+        out.append(f"ANSWERED: {a['item']} -> {a['answer']} [{a['file']}{' ' + a['date'] if a.get('date') else ''}] \"{a['quote']}\"")
+    for g in p.get("gaps", []):
+        out.append(f"GAP: {g}")
+    out.append("Answers are quoted word for word from the archive (unverifiable claims were kept as gaps).")
+    return finish(out)
+
+
+@tool()
+@guard
+def draft_message(client: str, intent: str = "", channel: str = "email", to: str = "", cc: str = "", subject: str = "",
+                  thread_id: str = "", text: str = "") -> str:
+    """Draft a client message on the tower, in the user's own tone (his past emails to that client), history-checked:
+    questions the client already answered are removed, conflicts are flagged, only real gaps are asked. channel="email"
+    -> also a Gmail draft (never sent; thread_id = Gmail thread to reply in); "slack" -> Drafts tab to copy.
+    Give `intent` (what to say) or your own `text` to check and polish. Never sends anything."""
+    r = api_post("/api/drafts/create", {"client": client, "intent": intent, "channel": channel, "to": to, "cc": cc,
+                                         "subject": subject, "thread_id": thread_id, "text": text, "source": "claude"})
+    if r.get("error"):
+        return r["error"]
+    did, d = r["id"], {}
+    for _ in range(int(DRAFT_WAIT / 3)):
+        d = api("/api/drafts/get", id=did)
+        if d.get("status") != "working":
+            break
+        time.sleep(3)
+    if d.get("status") == "working":
+        return f"Draft #{did} is still being written - it will appear on the Drafts tab ({link(tab='drafts')})."
+    if d.get("status") == "error":
+        return f"Draft #{did} failed: {d.get('error')}"
+    p = d.get("report") or {}
+    where = ("Gmail drafts + " if d.get("gmail_draft_id") else "") + "Drafts tab"
+    out = [f"Draft #{did} ({d['channel']}, {where}) - history: {len(p.get('answered', []))} already answered (removed), "
+           f"{len(p.get('conflicts', []))} conflicts, {len(p.get('gaps', []))} real gaps" + (f". Note: {d['error']}" if d.get("error") else "")]
+    for a in p.get("conflicts", []):
+        out.append(f"CONFLICT for the user: {a['item']} -> history: {a['answer']} [{a['file']}]")
+    out += ["", d.get("body") or ""]
+    return finish(out)
+
+
+@tool()
+@guard
+def voice_profile(rebuild: bool = False) -> str:
+    """The style guide the tower drafts with (how the user writes, built from his sent mail + his edits to drafts).
+    rebuild=True rebuilds it now (it also rebuilds weekly and after every 8 edits)."""
+    r = api("/api/drafts/voice", rebuild=1 if rebuild else "")
+    if r.get("started"):
+        return "Rebuilding on the tower - call voice_profile() again in a minute."
+    return r.get("text") or f"No voice profile yet. {r.get('error') or 'It is built once the archive has 10+ of your sent emails.'}"
+
+
+@tool()
+@guard
+def drafts_list(status: str = "ready", client: str = "") -> str:
+    """Drafts waiting on the dashboard (id, client, channel, subject, history check counts)."""
+    r = api("/api/drafts", status=status, client=client, limit=30)
+    rows = []
+    for d in r.get("items", []):
+        p = d.get("report") or {}
+        rows.append(f"#{d['id']} {d['status']} | {d['client']} | {d['channel']}{' (Gmail)' if d.get('gmail_draft_id') else ''} | "
+                    f"{(d.get('subject') or d.get('intent') or '')[:70]} | {len(p.get('answered', []))} answered, "
+                    f"{len(p.get('conflicts', []))} conflicts, {len(p.get('gaps', []))} gaps")
+    return finish([f"{len(rows)} drafts ({status or 'all'}) - {link(tab='drafts')}"] + rows)
 
 
 @tool()

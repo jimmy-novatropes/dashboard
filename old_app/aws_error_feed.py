@@ -2235,7 +2235,13 @@ def make_handler(store, workers, cfg):
             if u.path == "/api/deploy_impact":
                 rows = store.list_deploys(q.get("profile"), 0, q.get("function"))
                 if q.get("deployed_at"):
-                    rows = [r for r in rows if r["deployed_at"] <= int(q["deployed_at"])] or rows
+                    v = str(q["deployed_at"]).strip()   # epoch ms, or "YYYY-MM-DD HH:MM[:SS]" (tower local time)
+                    try:
+                        cut = int(float(v)) if re.fullmatch(r"\d+(\.\d+)?", v) else int(time.mktime(time.strptime(
+                            v[:19], "%Y-%m-%d %H:%M:%S" if len(v) >= 19 else "%Y-%m-%d %H:%M")) * 1000)
+                    except ValueError:
+                        return self.json({"error": f"deployed_at must be epoch ms or 'YYYY-MM-DD HH:MM:SS', got {v!r}"})
+                    rows = [r for r in rows if r["deployed_at"] <= cut + 60_000] or rows
                 if not rows:
                     return self.json({"error": "No deploys recorded for that function (yet)."})
                 if len({(r["profile"], r["region"]) for r in rows}) > 1 and not q.get("profile"):

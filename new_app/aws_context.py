@@ -43,12 +43,16 @@ SKIP_SENDERS = aws_intake.SKIP_SENDERS
 INTERNAL_DOMAINS = ["openflowdigital.com"]   # your own domains: never used to match a client
 MODEL_KIND = "context"                   # background kind (cloud, back to local after a failure / near the daily cap)
 MODEL_MIN_CONFIDENCE = 0.8
-CLASSIFY_BATCH = 25
+CLASSIFY_BATCH = 15
+CLASSIFY_MAX_TOKENS = 2500              # gpt-oss spends part of this on reasoning: keep it roomy
+SUMMARY_MAX_TOKENS = 3500
 SUMMARY_WORDS = 450
 SUMMARY_INPUT_CHARS = 60_000
 SAVE_ATTACHMENTS = False                 # True = save attachments below into _context/attachments
 ATTACH_EXT = (".pdf", ".docx", ".xlsx", ".csv", ".txt")
 ATTACH_MAX_MB = 15
+STATUS_AT = "07:30"                      # daily STATUS.md rebuild (tower local time), for clients with archived items
+STATUS_WORDS = 400
 ASK_MAX_FILES = 12                       # files (besides SUMMARY.md) the tower's model reads per question
 ASK_FILE_CHARS = 15_000
 REDACT = [                               # stored text: obvious secrets replaced by [redacted]
@@ -105,6 +109,10 @@ class Archive(threading.Thread):
         self.db.commit()
         self._seed_rules()
         self.busy, self.last_error, self.progress = False, None, ""
+        self.on_mail = None          # f(key, client) after a mail thread is archived (drafts: learn from sent replies)
+        self.on_meeting = None       # f(key, client, transcript, people) after a meeting is archived (follow-up pack)
+        self.after_run = None        # f() after each incremental run (drafts: voice profile upkeep)
+        self.status_inputs = None    # f(client) -> text: open tasks, deploys, drafts (from the dashboard) for STATUS.md
 
     # ---------------------------------------------------------------- small helpers
     def _q(self, sql, p=()):
@@ -198,7 +206,7 @@ class Archive(threading.Thread):
                     "You file emails and meetings under the client company they are about. Known clients: "
                     + ", ".join(known) + '. Answer JSON {"items":[{"id":"I1","client":"<one known client or empty>",'
                     '"confidence":0.0-1.0}]}. Empty client when unsure, internal, personal or a vendor/newsletter.',
-                    text, as_json=True, max_tokens=900, kind=MODEL_KIND)
+                    text, as_json=True, max_tokens=CLASSIFY_MAX_TOKENS, kind=MODEL_KIND)
                 d = ans if isinstance(ans, dict) else json.loads(re.search(r"\{.*\}", ans or "", re.S).group(0))
                 for r in d.get("items") or []:
                     it = ref.get(str(r.get("id", "")).strip("[] "))
@@ -328,6 +336,11 @@ class Archive(threading.Thread):
             c = self._write(it["key"], "email", client, how, it["first"], it["last"], it["subject"], it["people"],
                             len(it["parts"]), "".join(body), it["first"])
             changed.add(c)
+            if self.on_mail:
+                try:
+                    self.on_mail(it["key"], c)
+                except Exception as ex:
+                    self.last_error = f"on_mail: {type(ex).__name__}: {ex}"[:300]
             done += 1
         return done, changed
 
@@ -380,8 +393,14 @@ class Archive(threading.Thread):
                     + (f"Keywords: {', '.join(kw) if isinstance(kw, list) else kw}\n\n" if kw else "")
                     + "## Transcript\n\n" + "\n".join(lines) + "\n")
             client, how = cls.get(it["key"], ("", "?"))
-            changed.add(self._write(it["key"], "meeting", client, how, at, at, f.get("title") or "meeting",
-                                    it["people"], len(lines), body, at))
+            c = self._write(it["key"], "meeting", client, how, at, at, f.get("title") or "meeting",
+                            it["people"], len(lines), body, at)
+            changed.add(c)
+            if self.on_meeting:
+                try:
+                    self.on_meeting(it["key"], c, f, it["people"])
+                except Exception as ex:
+                    self.last_error = f"on_meeting: {type(ex).__name__}: {ex}"[:300]
         return len(items), changed
 
     # ---------------------------------------------------------------- client summary
@@ -417,7 +436,7 @@ class Archive(threading.Thread):
                 "source file name in brackets, e.g. [2026-11-20_kickoff_ab12.md]. Drop items that are clearly done. "
                 "Plain markdown, no preamble.",
                 f"CURRENT BRIEF:\n{prev[-12000:] or '(none yet)'}\n\nNEW / CHANGED ITEMS:\n" + "\n".join(chunks),
-                max_tokens=1400, kind=MODEL_KIND)
+                max_tokens=SUMMARY_MAX_TOKENS, kind=MODEL_KIND)
             text = ans if isinstance(ans, str) else json.dumps(ans)
             n_mail = sum(1 for r in rows if r[0] == "email")
             stamp = (f"# {client} - client brief\n\nAs of {_d(rows[0][2])} (newest item) - rebuilt {_d(_now_ms())} - "
@@ -431,9 +450,66 @@ class Archive(threading.Thread):
         except Exception as ex:
             self.set_meta(f"summary_stale:{client}", f"{type(ex).__name__}: {ex}"[:200])
 
+    # ---------------------------------------------------------------- client STATUS.md (one living status per client)
+    def _git_state(self, client):
+        d = self.client_dir(client)
+        repo = os.path.dirname(d) if os.path.basename(d) == CONTEXT_DIR else None
+        if not repo or not os.path.isdir(os.path.join(repo, ".git")):
+            return "(no repo folder found)"
+        import subprocess
+
+        def git(*a):
+            try:
+                return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=30).stdout.strip()
+            except Exception:
+                return ""
+        changed = [l for l in git("status", "--porcelain").splitlines() if not l.endswith("_context/")]
+        ahead = git("rev-list", "--count", "@{u}..HEAD") or "?"
+        return (f"branch {git('rev-parse', '--abbrev-ref', 'HEAD')}; {ahead} local commit(s) not pushed; "
+                f"{len(changed)} changed/uncommitted file(s)" + (": " + ", ".join(l[3:] for l in changed[:8]) if changed else "")
+                + "\nRecent commits:\n" + git("log", "-6", "--format=%cs %h %s"))
+
+    def rebuild_status(self, client):
+        d = self.client_dir(client)
+        sp = os.path.join(d, "SUMMARY.md")
+        brief = open(sp, encoding="utf-8").read()[:8000] if os.path.exists(sp) else "(no brief yet)"
+        extra = ""
+        if self.status_inputs:
+            try:
+                extra = self.status_inputs(client) or ""
+            except Exception as ex:
+                extra = f"(dashboard data unavailable: {type(ex).__name__})"
+        text = self.llm.chat(
+            f"Write the one-page working STATUS for client '{client}' for the consultant who does the work. Max "
+            f"{STATUS_WORDS} words, sections: Now (one line); Client asked / we owe (owner, due); Waiting on the client; "
+            "Built but NOT deployed (from the repo state: unpushed commits, uncommitted files) vs deployed; Recent "
+            "deploy problems; Open questions (only real ones); Next step. Cite brief file names in brackets where the "
+            "brief does. Facts only from the inputs. Plain markdown, no preamble.",
+            f"CLIENT BRIEF (from emails + meetings):\n{brief}\n\nDASHBOARD (tasks, deploys, drafts):\n{extra[:8000]}"
+            f"\n\nREPO STATE:\n{self._git_state(client)}", max_tokens=3500, kind=MODEL_KIND)
+        text = str(text).strip()
+        if len(text) < 80:
+            self.set_meta(f"status_error:{client}", "empty answer")
+            return False
+        with open(os.path.join(d, "STATUS.md"), "w", encoding="utf-8") as f:
+            f.write(f"# {client} - STATUS\n\nRebuilt {_d(_now_ms())} by the tower from the client brief, tasks, deploys "
+                    f"and the repo. Check the cited files before acting.\n\n" + redact(re.sub(r"^#\s.*\n", "", text, count=1)) + "\n")
+        self.set_meta(f"status_at:{client}", _now_ms())
+        self.set_meta(f"status_error:{client}", "")
+        return True
+
+    def rebuild_statuses(self):
+        for (c,) in self._q("SELECT DISTINCT client FROM items WHERE client != ''"):
+            try:
+                self.rebuild_status(c)
+            except Exception as ex:
+                self.set_meta(f"status_error:{c}", f"{type(ex).__name__}: {ex}"[:200])
+        self.set_meta("status_day", time.strftime("%Y-%m-%d"))
+
     # ---------------------------------------------------------------- runs
-    def run_range(self, start, end):
-        """Archive mail + meetings between two unix times; rebuild the summaries of clients that changed."""
+    def run_range(self, start, end, summaries=True):
+        """Archive mail + meetings between two unix times; rebuild the summaries of clients that changed
+        (summaries=False: only collect them - the backfill rebuilds each client once at the end)."""
         errs, changed, n_mail, n_meet = [], set(), 0, 0
         if os.path.exists(os.path.join(self.here, aws_intake.GMAIL_TOKEN_FILE)):
             try:
@@ -447,8 +523,9 @@ class Archive(threading.Thread):
                 changed |= ch
             except Exception as ex:
                 errs.append(f"fireflies: {type(ex).__name__}: {ex}"[:300])
-        for c in sorted(x for x in changed if x):
-            self.rebuild_summary(c)
+        if summaries:
+            for c in sorted(x for x in changed if x):
+                self.rebuild_summary(c)
         return {"emails": n_mail, "meetings": n_meet, "clients": sorted(x for x in changed if x), "errors": errs}
 
     def run_now(self, hours=None):
@@ -464,6 +541,11 @@ class Archive(threading.Thread):
             if not r["errors"]:
                 self.set_meta("last_end", now)
             self.set_meta("last_run", json.dumps({"at": _now_ms(), **r}))
+            if self.after_run:
+                try:
+                    self.after_run()
+                except Exception as ex:
+                    self.last_error = f"after_run: {type(ex).__name__}: {ex}"[:300]
             self.last_error = "; ".join(r["errors"]) or None
             if r["errors"]:
                 self.event("warning", "context", "archive", self.last_error)
@@ -480,12 +562,17 @@ class Archive(threading.Thread):
             while t < end:
                 t2 = min(end, t + BACKFILL_STEP_DAYS * 86400)
                 self.progress = f"backfill {_d(t * 1000)[:10]} -> {_d(t2 * 1000)[:10]}"
-                r = self.run_range(t, t2)
+                r = self.run_range(t, t2, summaries=False)
+                pending = set(json.loads(self.meta("backfill_clients", "[]"))) | set(r["clients"])
+                self.set_meta("backfill_clients", json.dumps(sorted(pending)))
                 if r["errors"]:
                     self.last_error = "backfill: " + "; ".join(r["errors"])
                     return False
                 t = t2
                 self.set_meta("backfill_pos", t)
+            for c in json.loads(self.meta("backfill_clients", "[]")):
+                self.progress = f"backfill: writing the {c} brief"
+                self.rebuild_summary(c)
             self.set_meta("backfill_done", days)
             self.set_meta("last_end", end)
             return True
@@ -517,6 +604,9 @@ class Archive(threading.Thread):
                     self.run_now()
                 if time.strftime("%H") == "03":
                     self.prune()
+                if self.meta("backfill_done") is not None and time.strftime("%H:%M") >= STATUS_AT \
+                        and self.meta("status_day") != time.strftime("%Y-%m-%d"):
+                    self.rebuild_statuses()
             except Exception as ex:
                 self.last_error = f"{type(ex).__name__}: {ex}"[:300]
                 self.event("error", "context", "archive", self.last_error)
@@ -586,8 +676,8 @@ class Archive(threading.Thread):
     def read_file(self, client, name, max_chars=20000):
         rows = self._q("SELECT path FROM items WHERE client=?", (client,))
         p = next((r[0] for r in rows if os.path.basename(r[0]) == name or name in os.path.basename(r[0])), None)
-        if name == "SUMMARY.md":
-            p = os.path.join(self.client_dir(client), "SUMMARY.md")
+        if name in ("SUMMARY.md", "STATUS.md"):
+            p = os.path.join(self.client_dir(client), name)
         if not p or not os.path.exists(p):
             return {"error": f"no file {name!r} for {client}"}
         t = open(p, encoding="utf-8").read()
@@ -611,9 +701,10 @@ class Archive(threading.Thread):
             scored.append((score, path, text))
         scored.sort(key=lambda x: -x[0])
         docs = []
-        sp = os.path.join(d, "SUMMARY.md")
-        if os.path.exists(sp):
-            docs.append({"name": "SUMMARY.md", "text": open(sp, encoding="utf-8").read()})
+        for fn in ("STATUS.md", "SUMMARY.md"):
+            sp = os.path.join(d, fn)
+            if os.path.exists(sp):
+                docs.append({"name": fn, "text": open(sp, encoding="utf-8").read()})
         for _, path, text in scored[:ASK_MAX_FILES]:
             docs.append({"name": os.path.basename(path), "text": text[:ASK_FILE_CHARS]})
         return docs, {"as_of": _d(rows[0][2]) if rows else None, "items": len(rows),

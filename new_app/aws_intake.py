@@ -37,7 +37,8 @@ BATCH_CHARS = 24000              # text per model call
 MAX_TOKENS = 3500                # model answer size per batch (tasks + reply drafts)
 GMAIL_CLIENT_FILE = "gmail_client.json"
 GMAIL_TOKEN_FILE = "gmail_token.json"
-GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
+GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
+                "https://www.googleapis.com/auth/gmail.compose"]   # compose = create drafts (aws_drafts never sends)
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
 FIREFLIES_URL = "https://api.fireflies.ai/graphql"
 
@@ -78,7 +79,7 @@ def gmail_session(here):
     path = os.path.join(here, GMAIL_TOKEN_FILE)
     if not os.path.exists(path):
         raise RuntimeError(f"Gmail not signed in ({GMAIL_TOKEN_FILE} missing) - run deploy_tower.py with GMAIL_SIGN_IN = True")
-    creds = Credentials.from_authorized_user_file(path, GMAIL_SCOPES)
+    creds = Credentials.from_authorized_user_file(path)          # the scopes the token was granted (read-only or + drafts)
     if not creds.valid:
         creds.refresh(Request())
         with open(path, "w") as f:
@@ -350,11 +351,20 @@ class Intake(threading.Thread):
                     errs.append(f"model: {type(ex).__name__}: {ex}"[:300])
                     continue                       # not marked seen -> tried again next run
                 per = {}
-                rows = []
+                rows, replies = [], []
                 for it, t in found:
                     per[it["id"]] = per.get(it["id"], 0) + 1
                     rows.append(to_item(it, t, per[it["id"]], clients))
+                    if it["kind"] == "email" and str(t.get("reply_draft") or "").strip():
+                        replies.append((it, rows[-1], str(t["reply_draft"]).strip()))
                 res = self.tasks.add(rows) if rows else {"added": []}
+                drafts = getattr(self, "drafts", None)
+                for it, row, text in replies if drafts else []:
+                    try:                       # history-checked reply -> Gmail draft + Drafts tab (never sent)
+                        drafts.create(row["client"], "email", f"{row['title']}: {row['request']}", thread_id=it.get("thread") or "",
+                                      text=text, source="intake", ref=row["external_id"])
+                    except Exception as ex:
+                        errs.append(f"draft: {type(ex).__name__}: {ex}"[:200])
                 added += res.get("added", [])
                 self._mark([it["id"] for it in b])
             n_mail = sum(1 for i in new if i["kind"] == "email")

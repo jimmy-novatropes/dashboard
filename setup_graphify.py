@@ -38,7 +38,7 @@ SETUP_CLAUDE_CODE_PROJECT = True # CLAUDE.md section + PreToolUse hook in each r
 GIT_LOCAL_EXCLUDE = True         # add Graphify's files to .git/info/exclude (local only, never committed)
 GIT_EXCLUDE_ENTRIES = ["graphify-out/", ".claude/", ".gitattributes", "CLAUDE.md", ".graphifyignore"]  # only hides UNTRACKED files
 # Files Graphify skips in every repo (written to a local .graphifyignore, gitignore syntax)
-GRAPHIFY_IGNORE = ["archive/", "*_old*.py", "*_backup*.py", "*_old*.js", "*_backup*.js"]
+GRAPHIFY_IGNORE = ["_context/", "archive/", "*_old*.py", "*_backup*.py", "*_old*.js", "*_backup*.js"]
 CLEAN_EXCLUDED_REPOS = True      # remove Graphify git hooks + Claude hook from repos in find_repos EXCLUDE
 
 MERGE_GRAPHS = True              # True = one merged graph + one MCP server; False = one server per repo

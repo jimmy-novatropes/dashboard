@@ -21,12 +21,12 @@ import urllib.request
 COMMIT = True                           # commit COMMIT_PATHS locally (if changed)
 PUSH = False                            # True = also git pull --rebase + git push to GitHub
 COMMIT_MESSAGE = ""                     # "" = automatic ("Update: <changed files>"); or write your own
-COMMIT_PATHS = [".gitignore", "CLAUDE.md", "new_app", "old_app", "logging_kit", "backup_ai", "claude_on_ollama.py", "claude_panes.py"]   # never config.json / *.db (git-ignored)
+COMMIT_PATHS = [".gitignore", "CLAUDE.md", "new_app", "old_app", "logging_kit", "backup_ai", "claude_on_ollama.py", "claude_panes.py", "setup_token_savers.py", "setup_graphify.py", "tools"]   # never config.json / *.db (git-ignored)
 COMMIT_TRAILER = ("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n"
                   "Claude-Session: https://claude.ai/code/session_011KCTv4MMSvGb1qCJvzuc34")
 CHECK_FILES = ["aws_error_feed.py", "aws_tasks.py", "aws_local.py", "aws_ops.py", "aws_health.py",
                "aws_prefs.py", "aws_infra.py", "aws_intake.py", "aws_brief.py", "aws_research.py", "aws_updates.py", "aws_quality.py", "mcp_server.py"]
-GMAIL_SIGN_IN = False                   # True ONCE: opens the browser to allow read-only Gmail for the daily intake
+GMAIL_SIGN_IN = False                   # True ONCE: opens the browser to allow Gmail read + create drafts (intake, archive, drafts)
 INTAKE_RUN_NOW = False                  # True = run the daily intake for yesterday after the restart (to test it)
 INTAKE_PACKAGES = {"google.auth": "google-auth", "google_auth_oauthlib": "google-auth-oauthlib",
                    "requests": "requests", "pypdf": "pypdf"}   # import name -> pip name, installed if missing
@@ -169,7 +169,7 @@ def intake_setup():
         code, out = run([sys.executable, "-m", "pip", "install", "--quiet"] + missing)
         print(out.splitlines()[-1] if out else "ok")
     if GMAIL_SIGN_IN:
-        say("Gmail sign-in: a browser window opens - pick your account and allow read-only access")
+        say("Gmail sign-in: a browser window opens - pick your account and allow reading mail and creating drafts (it never sends)")
         try:
             sys.path.insert(0, HERE)
             import aws_intake

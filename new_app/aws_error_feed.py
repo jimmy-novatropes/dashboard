@@ -82,6 +82,7 @@ import aws_brief  # noqa: E402  (daily morning brief written by the tower's mode
 import aws_updates  # noqa: E402  (weekly client update email drafts -> proposed tasks)
 import aws_quality  # noqa: E402  (triage outcomes + eval, diff review, bug-class sweep, bad-deploy alerts)
 import aws_personal  # noqa: E402  (personal tasks + background Ollama research, personal.db)
+import aws_drafts  # noqa: E402  (history-checked client drafts: Gmail drafts + Drafts tab)
 import aws_context  # noqa: E402  (client mail + meeting archive in each repo's _context folder)
 import aws_claude_plan  # noqa: E402  (Claude plan usage, all models: session logs on tower + laptop)
 import aws_research  # noqa: E402  (web research: Ollama web search + fetch, cloud model writes a cited report)
@@ -2252,6 +2253,7 @@ QUALITY = None
 HEALTH = None
 PLAN = None           # Claude plan usage (aws_claude_plan)
 CONTEXT = None        # client mail + meeting archive (aws_context)
+DRAFTS = None         # history-checked client drafts (aws_drafts)
 DRAIN = None
 PREFS = None
 PICKER = None
@@ -2492,6 +2494,12 @@ def make_handler(store, workers, cfg):
                 hours = float(q["hours"]) if q.get("hours") else None
                 threading.Thread(target=c.run_now, args=(hours,), daemon=True).start()
                 return self.json({"started": True})
+            if path == "/api/context/status_rebuild":
+                client = q.get("client", "")
+                if client not in c.clients():
+                    return self.json({"error": f"unknown client {client!r}"})
+                threading.Thread(target=c.rebuild_status, args=(client,), daemon=True).start()
+                return self.json({"started": True})
             if path == "/api/context/ask":
                 client, question = q.get("client", ""), q.get("question", "").strip()
                 if client not in c.clients():
@@ -2607,7 +2615,8 @@ def make_handler(store, workers, cfg):
             u = urlparse(self.path)
             if u.path not in ("/api/ai/read", "/api/ai/prompt", "/api/ai/filemap", "/api/ai/filemap_known",
                               "/api/ai/research", "/api/ai/review", "/api/tasks/add", "/api/tasks/update",
-                              "/api/personal/add", "/api/personal/update", "/api/claude_plan/push"):
+                              "/api/personal/add", "/api/personal/update", "/api/claude_plan/push",
+                              "/api/drafts/create", "/api/drafts/check", "/api/drafts/update"):
                 return self.send(404, "not found", "text/plain")
             n = int(self.headers.get("Content-Length") or 0)
             if n > 12_000_000:
@@ -2616,6 +2625,20 @@ def make_handler(store, workers, cfg):
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             except ValueError:
                 return self.send(400, "bad json", "text/plain")
+            if u.path.startswith("/api/drafts/"):
+                if not DRAFTS or not isinstance(body, dict):
+                    return self.json({"error": "drafts not loaded"})
+                if u.path == "/api/drafts/create":
+                    if not body.get("client") or not (body.get("intent") or body.get("text")):
+                        return self.json({"error": "client and intent (or text) are required"})
+                    return self.json({"id": DRAFTS.create(str(body["client"]), str(body.get("channel") or "email"),
+                                                          str(body.get("intent") or ""), str(body.get("to") or ""),
+                                                          str(body.get("cc") or ""), str(body.get("subject") or ""),
+                                                          str(body.get("thread_id") or ""), str(body.get("text") or ""),
+                                                          str(body.get("source") or "manual"))})
+                if u.path == "/api/drafts/check":
+                    return self.json({"id": DRAFTS.start_check(str(body.get("client") or ""), str(body.get("text") or ""))})
+                return self.json(DRAFTS.update(int(body.get("id") or 0), body.get("status"), body.get("body")))
             if u.path == "/api/claude_plan/push":
                 if not PLAN or not isinstance(body, dict):
                     return self.json({"error": "claude plan not loaded"})
@@ -2711,6 +2734,26 @@ def make_handler(store, workers, cfg):
                 return self.json(BRIEF.latest())
             if u.path.startswith("/api/context/"):
                 return self.context_get(u.path, q)
+            if u.path.startswith("/api/drafts"):
+                if not DRAFTS:
+                    return self.json({"error": "drafts not loaded"})
+                if u.path == "/api/drafts":
+                    return self.json({"items": DRAFTS.list(q.get("status", ""), q.get("client", ""), int(q.get("limit") or 50)),
+                                      "counts": DRAFTS.counts(), "gmail": DRAFTS.gmail_can_draft(),
+                                      "clients": CONTEXT.clients() if CONTEXT else []})
+                if u.path == "/api/drafts/get":
+                    return self.json(DRAFTS._row(int(q.get("id") or 0)) or {"error": "no such draft"})
+                if u.path == "/api/drafts/job":
+                    return self.json(DRAFTS.jobs.get(q.get("id", "")) or {"error": "unknown job"})
+                if u.path == "/api/drafts/voice":
+                    if q.get("rebuild"):
+                        threading.Thread(target=DRAFTS.build_voice, daemon=True).start()
+                        return self.json({"started": True})
+                    return self.json({"text": DRAFTS.voice_text() if os.path.exists(DRAFTS.voice_path()) else "",
+                                      "error": CONTEXT.meta("voice_error") or ""})
+                if u.path == "/api/drafts/set":
+                    return self.json(DRAFTS.update(int(q.get("id") or 0), q.get("status")))
+                return self.send(404, "not found", "text/plain")
             if u.path == "/api/claude_plan/mark":
                 if not PLAN:
                     return self.json({"error": "claude plan not loaded"})
@@ -2790,7 +2833,13 @@ def make_handler(store, workers, cfg):
             if u.path == "/api/deploy_impact":
                 rows = store.list_deploys(q.get("profile"), 0, q.get("function"))
                 if q.get("deployed_at"):
-                    rows = [r for r in rows if r["deployed_at"] <= int(q["deployed_at"])] or rows
+                    v = str(q["deployed_at"]).strip()   # epoch ms, or "YYYY-MM-DD HH:MM[:SS]" (tower local time)
+                    try:
+                        cut = int(float(v)) if re.fullmatch(r"\d+(\.\d+)?", v) else int(time.mktime(time.strptime(
+                            v[:19], "%Y-%m-%d %H:%M:%S" if len(v) >= 19 else "%Y-%m-%d %H:%M")) * 1000)
+                    except ValueError:
+                        return self.json({"error": f"deployed_at must be epoch ms or 'YYYY-MM-DD HH:MM:SS', got {v!r}"})
+                    rows = [r for r in rows if r["deployed_at"] <= cut + 60_000] or rows
                 if not rows:
                     return self.json({"error": "No deploys recorded for that function (yet)."})
                 if len({(r["profile"], r["region"]) for r in rows}) > 1 and not q.get("profile"):
@@ -2936,6 +2985,7 @@ tr.click:hover{background:var(--bg);cursor:pointer}
    <button data-v="clients" class="on">Clients</button>
    <button data-v="tasks">Tasks<span class="n" id="n-tasks"></span></button>
    <button data-v="personal">Personal<span class="n" id="n-personal"></span></button>
+   <button data-v="drafts">Drafts<span class="n" id="n-drafts"></span></button>
    <button data-v="errors">Errors<span class="n" id="n-error"></span></button>
    <button data-v="suspect">Hidden errors?<span class="n" id="n-suspect"></span></button>
    <button data-v="all">All logs<span class="n" id="n-all"></span></button>
@@ -3009,6 +3059,20 @@ tr.click:hover{background:var(--bg);cursor:pointer}
    <button type="submit">Save</button> <button type="button" id="tCancel">Cancel</button> <span id="tFormErr" class="up small"></span>
   </form><datalist id="tClients"></datalist>
   <div id="tBody"></div></div>
+ <div id="v-drafts" class="view">
+  <p class="help">Client message <b>drafts</b>. Each one is checked against the client's archived emails and meetings first: questions they already answered are removed (or turned into a short confirmation), conflicts with what they said are flagged here, and only real gaps stay as questions. Email drafts also go to <b>Gmail drafts</b> (never sent); Slack drafts are copied from here.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+   <select id="dStatus"><option value="ready,working,error">Open</option><option value="sent">Sent</option><option value="dismissed">Dismissed</option><option value="">All</option></select>
+   <button id="dNew">+ New draft / check</button>
+   <span id="dState" class="small" style="color:var(--mute)"></span>
+  </div>
+  <div id="dForm" class="ev info" style="display:none;padding:10px 14px;margin-bottom:10px">
+   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px"><select id="dClient"></select><select id="dChan"><option value="email">Email (Gmail draft)</option><option value="slack">Slack (copy)</option></select><input id="dTo" placeholder="to (optional)"><input id="dThread" placeholder="Gmail thread id to reply to (optional)"></div>
+   <textarea id="dIntent" rows="4" style="width:100%;font:inherit" placeholder="What to say (draft), or paste questions / a feature plan and press 'check history only'"></textarea>
+   <div style="margin-top:6px"><button id="dGo">write draft</button> <button id="dCheck">check history only</button> <span id="dMsg" class="small"></span></div>
+  </div>
+  <div id="dBody"></div>
+ </div>
  <div id="v-personal" class="view">
   <p class="help">Your <b>personal</b> to-dos, kept apart from work tasks in <b>personal.db</b> on the tower (never synced). Add one here or tell Claude <i>"add X to my personal tasks"</i>. The tower's Ollama model researches each task in the background (web search + pages) and writes <b>What to do next</b>; open tasks are re-checked weekly. Click a row for findings and sources.</p>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
@@ -3221,7 +3285,7 @@ async function counts(){
 async function refresh(newIds,force){
   if(busy)return; busy=true;
   try{
-    const HEAVY={tasks:loadTasks,personal:loadPersonal,clients:loadClients,runs:loadRuns,trace:pollTrace,volume:loadVolume,deploys:loadDeploys,partners:loadPartners,schedules:loadSchedules,inventory:loadInventory,apis:loadApis,digest:loadDigest,health:loadHealth};
+    const HEAVY={tasks:loadTasks,personal:loadPersonal,drafts:loadDrafts,clients:loadClients,runs:loadRuns,trace:pollTrace,volume:loadVolume,deploys:loadDeploys,partners:loadPartners,schedules:loadSchedules,inventory:loadInventory,apis:loadApis,digest:loadDigest,health:loadHealth};
     if(tab==='patterns'||HEAVY[tab]){
       if(force||Date.now()-lastHeavy>30000){ lastHeavy=Date.now();
         tab==='patterns'?(sumRows=await getJ('/api/summary?'+params(false)),renderSummary()):await HEAVY[tab](); }
@@ -3533,6 +3597,41 @@ let pRows=[], pOpen=new Set(), pEdit=null, pqTimer=null, pPoll=null;
 const RST={queued:'⏳ queued',running:'🔎 researching…',done:'✓ researched',error:'⚠ failed',off:'— off'};
 const pSteps=t=>t.next_steps?`<div style="white-space:pre-wrap;font-size:12.5px;line-height:1.45;max-width:560px">${esc(t.next_steps)}</div>`:`<span class="small" style="color:var(--mute)">${t.research_status==='off'?'research off':t.research_status==='error'?'research failed':'researching soon…'}</span>`;
 const pDetail=t=>`<div style="padding:6px 4px;font-size:13px;line-height:1.5">${t.details?`<div style="white-space:pre-wrap"><b>Details:</b> ${esc(t.details)}</div>`:''}${t.notes?`<div style="white-space:pre-wrap"><b>Notes:</b> ${esc(t.notes)}</div>`:''}${t.findings?`<div style="white-space:pre-wrap;margin-top:6px"><b>Findings:</b>\n${esc(t.findings)}</div>`:''}${(t.sources||[]).length?`<div style="margin-top:6px"><b>Sources:</b><ol style="margin:2px 0 0 18px;padding:0">${t.sources.map(x=>`<li><a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.title)}</a></li>`).join('')}</ol></div>`:''}${(t.queries||[]).length?`<div class="small" style="color:var(--mute)">searched: ${esc(t.queries.join(' · '))}</div>`:''}${t.research_error?`<div class="small" style="color:var(--err)">${esc(t.research_error)}</div>`:''}<div class="small" style="color:var(--mute)">#${t.id} · added ${ago(t.created)}${t.researched_at?' · researched '+ago(t.researched_at)+(t.research_model?' by '+esc(t.research_model):''):''}${t.done_at?' · done '+ago(t.done_at):''}</div></div>`;
+let dPoll=null;
+async function loadDrafts(){
+  const r=await getJ('/api/drafts?'+new URLSearchParams({status:$('dStatus').value}));
+  if(r.error){$('dBody').innerHTML=`<div class="empty">${esc(r.error)}</div>`;return}
+  const c=r.counts||{}; $('n-drafts').textContent=c.ready||'';
+  if(!$('dClient').options.length)$('dClient').innerHTML=(r.clients||[]).map(x=>`<option>${esc(x)}</option>`).join('');
+  $('dState').innerHTML=r.gmail?'Email drafts are also saved to Gmail drafts (never sent).':'<span style="color:var(--sus)">Gmail drafts need permission: set GMAIL_SIGN_IN = True in deploy_tower.py once. Email drafts stay here meanwhile.</span>';
+  const rep=x=>{const p=x.report||{};if(p.error||p.note&&!(p.answered||[]).length&&!(p.gaps||[]).length)return `<div class="small" style="color:var(--mute)">${esc(p.error||p.note||'')}</div>`;
+    const li=(arr,f)=>(arr||[]).map(f).join('');
+    return `<details style="margin:6px 0"><summary class="small"><b style="color:var(--ok)">${(p.answered||[]).length} already answered</b> · <b style="color:var(--err)">${(p.conflicts||[]).length} conflict</b> · <b>${(p.gaps||[]).length} real gap(s)</b>${(p.unverified||[]).length?` · ${p.unverified.length} unverified`:''} — history as of ${esc(p.as_of||'?')}</summary>
+      <div class="small" style="margin-top:4px">${li(p.conflicts,a=>`<div style="color:var(--err)">⚠ ${esc(a.item)} → history: ${esc(a.answer)} <i>[${esc(a.file)}${a.date?' · '+esc(a.date):''}]</i><br>&nbsp;&nbsp;“${esc(a.quote)}”</div>`)}
+      ${li(p.answered,a=>`<div>✓ ${esc(a.item)} → ${esc(a.answer)} <i>[${esc(a.file)}${a.date?' · '+esc(a.date):''}]</i><br>&nbsp;&nbsp;“${esc(a.quote)}”</div>`)}
+      ${li(p.gaps,g=>`<div>? ${esc(g)}</div>`)}${li(p.unverified,a=>`<div style="color:var(--mute)">(not verified - kept as a gap) ${esc(a.item)}</div>`)}</div></details>`};
+  $('dBody').innerHTML=(r.items||[]).map(x=>`<div class="ev info" style="padding:8px 12px;margin-bottom:8px" data-id="${x.id}">
+    <div class="meta"><b>#${x.id} ${esc(x.client||'')}</b><span class="chip">${x.channel==='slack'?'Slack - copy from here':'Email'+(x.gmail_draft_id?' - in Gmail drafts':'')}</span><span>${esc(x.source||'')}</span><span>${esc(x.status)}</span><span>${when(x.created)}</span></div>
+    <div class="small" style="color:var(--mute)">${esc((x.subject?x.subject+' — ':'')+(x.intent||'').slice(0,300))}</div>
+    ${x.status==='working'?'<div class="small">writing + checking history…</div>':rep(x)}
+    ${x.error?`<div class="small" style="color:var(--sus)">${esc(x.error)}</div>`:''}
+    ${x.status==='working'?'':`<textarea class="dTxt" rows="${Math.min(16,Math.max(5,(x.body||'').split('\n').length+1))}" style="width:100%;font:inherit">${esc(x.body||'')}</textarea>
+    <div style="margin-top:4px"><button class="act" data-a="copy">copy</button><button class="act" data-a="save">save edits${x.gmail_draft_id?' (+ Gmail)':''}</button>${x.gmail_draft_id?'<a class="act" target="_blank" href="https://mail.google.com/mail/u/0/#drafts">open Gmail drafts</a>':''}<button class="act" data-a="sent">mark sent</button><button class="act" data-a="dismissed">dismiss</button></div>`}
+  </div>`).join('')||'<div class="empty">No drafts. They appear here from the daily intake (replies), from Claude (draft_message), or from "New draft".</div>';
+  $('dBody').querySelectorAll('button.act').forEach(b=>b.onclick=async()=>{const card=b.closest('[data-id]'),id=+card.dataset.id,t=card.querySelector('.dTxt');
+    if(b.dataset.a==='copy'){try{await navigator.clipboard.writeText(t.value);b.textContent='copied ✓'}catch(e){t.select();document.execCommand('copy');b.textContent='copied ✓'}return}
+    if(b.dataset.a==='save'){b.textContent='saving…';await postJ('/api/drafts/update',{id,body:t.value});b.textContent='saved ✓';return}
+    await getJ('/api/drafts/set?'+new URLSearchParams({id,status:b.dataset.a}));loadDrafts()});
+  clearTimeout(dPoll); if(tab==='drafts'&&(r.items||[]).some(x=>x.status==='working'))dPoll=setTimeout(loadDrafts,5000);
+}
+$('dStatus').onchange=()=>loadDrafts();
+$('dNew').onclick=()=>{$('dForm').style.display=$('dForm').style.display==='none'?'':'none'};
+$('dGo').onclick=async()=>{const b={client:$('dClient').value,channel:$('dChan').value,intent:$('dIntent').value.trim(),thread_id:$('dThread').value.trim(),to:$('dTo').value.trim()};
+  if(!b.intent)return; $('dMsg').textContent='started…'; const r=await postJ('/api/drafts/create',b); $('dMsg').textContent=r.error||`draft #${r.id} is being written + checked`; $('dIntent').value=''; loadDrafts()};
+$('dCheck').onclick=async()=>{const text=$('dIntent').value.trim(); if(!text)return; $('dMsg').textContent='checking history…';
+  const r=await postJ('/api/drafts/check',{client:$('dClient').value,text}); if(r.error){$('dMsg').textContent=r.error;return}
+  for(let i=0;i<60;i++){await new Promise(s=>setTimeout(s,2000)); const j=await getJ('/api/drafts/job?id='+r.id); if(j.status!=='running'){const p=j.result||{};
+    $('dMsg').innerHTML=j.error?esc(j.error):`<b>${(p.answered||[]).length} already answered</b>, ${(p.conflicts||[]).length} conflict, ${(p.gaps||[]).length} real gap(s):<br>`+[...(p.conflicts||[]).map(a=>'⚠ '+esc(a.item)+' → '+esc(a.answer)+' ['+esc(a.file)+']'),...(p.answered||[]).map(a=>'✓ '+esc(a.item)+' → '+esc(a.answer)+' ['+esc(a.file)+']'),...(p.gaps||[]).map(g=>'? '+esc(g))].join('<br>');return}}};
 async function loadPersonal(){
   const p=new URLSearchParams({status:$('pStatus').value,q:$('pQ').value.trim()});
   const r=await getJ('/api/personal?'+p);
@@ -3592,6 +3691,7 @@ async function loadClients(){
   const all=await getJ('/api/ops/clients'); loadPrefs(); loadBrief(false);
   const tc=await getJ('/api/tasks/counts').catch(()=>({})); $('n-tasks').textContent=Object.values(tc).reduce((s,x)=>s+x.open,0)||'';
   getJ('/api/personal/counts').then(pc=>$('n-personal').textContent=pc.open||'').catch(()=>{});
+  getJ('/api/drafts?status=ready&limit=1').then(dc=>$('n-drafts').textContent=(dc.counts||{}).ready||'').catch(()=>{});
   const tlink=p=>{const x=tc[p];return x?`<a data-tasks="${esc(p)}"${x.overdue?' style="color:var(--err)"':''}>${x.open} task${x.open>1?'s':''}${x.overdue?` (${x.overdue} overdue)`:''}</a>`:''};
   const cards=all.filter(c=>!c.asleep), sleeping=all.filter(c=>c.asleep);
   const red=cards.filter(c=>c.status==='red').length, amb=cards.filter(c=>c.status==='amber').length;
@@ -3703,7 +3803,7 @@ function show(v){
   tab=v; document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));
   const feed=['errors','suspect','all'].includes(v);
   $('v-feed').classList.toggle('on',feed); $('v-patterns').classList.toggle('on',v==='patterns'); $('v-volume').classList.toggle('on',v==='volume'); $('v-deploys').classList.toggle('on',v==='deploys'); $('v-partners').classList.toggle('on',v==='partners');
-  ['schedules','inventory','apis','digest','health','clients','tasks','personal','runs','trace'].forEach(x=>$('v-'+x).classList.toggle('on',v===x));
+  ['schedules','inventory','apis','digest','health','clients','tasks','personal','drafts','runs','trace'].forEach(x=>$('v-'+x).classList.toggle('on',v===x));
   $('fLevel').style.display=(v==='all'||v==='patterns')?'':'none';
   if(v==='patterns'&&!$('fLevel').dataset.touched)$('fLevel').value='error,suspect';
   if(v==='all'&&!$('fLevel').dataset.touched)$('fLevel').value='error,suspect,warning,info';
@@ -3934,6 +4034,24 @@ def main():
     global CONTEXT
     CONTEXT = aws_context.Archive(LLM, cfg, HERE, lambda: sorted({w.profile for w in workers}), print, HEALTH.event)
     CONTEXT.start()
+    global DRAFTS
+    DRAFTS = aws_drafts.Drafts(LLM, CONTEXT, HERE, HEALTH.event, TASKS)
+    INTAKE.drafts = DRAFTS
+    CONTEXT.on_mail, CONTEXT.on_meeting, CONTEXT.after_run = DRAFTS.on_mail, DRAFTS.on_meeting, DRAFTS.maybe_rebuild_voice
+
+    def status_inputs(client):          # what STATUS.md needs from the dashboard
+        out = ["OPEN TASKS:"]
+        for t in TASKS.list(status="open,in_progress,waiting,proposed", client=client, limit=40):
+            out.append(f"- #{t['id']} [{t['status']}{'|due ' + t['due'] if t.get('due') else ''}] {t['title']}"
+                       + (" (READY: PR/draft)" if t.get("pr_url") or t.get("draft") else ""))
+        out.append("DEPLOYS (14 days):")
+        for d in store.list_deploys(client, int(time.time() * 1000) - 14 * 86_400_000, None, 12):
+            out.append(f"- {time.strftime('%m-%d %H:%M', time.localtime(d['deployed_at'] / 1000))} {d['function']} ({d.get('kind', '')})")
+        out.append("DRAFTS WAITING:")
+        out += [f"- #{x['id']} {x['channel']}: {(x.get('subject') or x.get('intent') or '')[:80]}" for x in DRAFTS.list("ready", client, 10)]
+        return "\n".join(out)
+    CONTEXT.status_inputs = status_inputs
+    print(f"Drafts: on (Gmail drafts {'allowed' if DRAFTS.gmail_can_draft() else 'need GMAIL_SIGN_IN again'})")
     print(f"Client context archive: {'on' if CONTEXT.enabled else 'off'} -> {CONTEXT.root}")
     global PRCLOSE
     PRCLOSE = aws_prclose.PRClose(TASKS, os.path.dirname(os.path.dirname(HERE)), print)
