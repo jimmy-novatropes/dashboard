@@ -19,3 +19,4 @@ claude_plan_state*.json.tmp
 _backups/
 context.db*
 new_app/voice.md
+new_app/test_baseline.json

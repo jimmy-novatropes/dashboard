@@ -50,6 +50,12 @@ SWEEP_SKIP_DIRS = {"graphify-out", "_graphify", ".git", "node_modules", "venv", 
 ALERT_EVERY_S = 600               # bad-deploy check interval
 ALERT_WINDOW_H = 6                # before/after window per deploy
 ALERT_VERDICTS = ("worse", "new errors")
+VERDICT_WINDOWS_H = (6, 24)       # deploy verdict pushed to you this long after each deploy, per function
+VERDICT_LATE_H = 3                # a window that came due longer ago than this (dashboard was off) is stored, not emailed
+VERDICT_EMAIL = True              # one Gmail draft to you per day, updated as verdicts come in (never sent); False = dashboard only
+VERDICT_EMAIL_ONLY_BAD = False    # True = the email lists only deploys that need a look
+VERDICT_BAD = ("worse", "new errors")
+VERDICT_KEEP_DAYS = 90
 
 # ------------------------------------------------------------------------------------------ prompts
 REVIEW_FOCUS = {
@@ -121,6 +127,10 @@ def init_db(store):
             CREATE TABLE IF NOT EXISTS sweeps(
                 etype TEXT, sig TEXT, profile TEXT, at INTEGER, bug_class TEXT, hits INTEGER, confirmed INTEGER, data TEXT,
                 PRIMARY KEY(etype, sig, profile));
+            CREATE TABLE IF NOT EXISTS deploy_verdicts(
+                profile TEXT, function TEXT, deployed_at INTEGER, window_h INTEGER, at INTEGER, verdict TEXT, kind TEXT,
+                bad_before INTEGER, bad_after INTEGER, calls_before INTEGER, calls_after INTEGER, detail TEXT,
+                pushed INTEGER, PRIMARY KEY(profile, function, deployed_at, window_h));
             CREATE TABLE IF NOT EXISTS deploy_alerts(
                 profile TEXT, function TEXT, deployed_at INTEGER, at INTEGER, verdict TEXT, task_id INTEGER,
                 PRIMARY KEY(profile, function, deployed_at));
@@ -182,6 +192,7 @@ class Quality(threading.Thread):
         super().__init__(daemon=True, name="quality")
         self.llm, self.store, self.tasks, self.cfg, self.jobs = llm, store, tasks, cfg, jobs
         self.deploy_check = deploy_check            # (deploy row, window_hours) -> impact dict or None
+        self.drafts = None                          # aws_drafts.Drafts: deploy verdicts become a Gmail draft to you
         self.event = event or (lambda *a: None)
         qc = cfg.get("quality") or {}
         self.enabled = qc.get("enabled", True)
@@ -653,6 +664,102 @@ class Quality(threading.Thread):
             n += 1
         return n
 
+    # ---------------------------------------------------------------- 6. deploy verdicts pushed to you (6 h / 24 h)
+    def push_verdicts(self):
+        """Per function, VERDICT_WINDOWS_H after each deploy: store the before/after verdict, post it to the dashboard
+        (event + Deploys tab) and keep one Gmail draft to you per day up to date. Never sends anything."""
+        if not self.deploy_check:
+            return 0
+        now = _now()
+        maxw = max(VERDICT_WINDOWS_H)
+        done = {tuple(r) for r in self._q("SELECT profile, function, deployed_at, window_h FROM deploy_verdicts "
+                                          "WHERE deployed_at >= ?", (now - (maxw + 48) * 3_600_000,))}
+        by_fn = {}
+        for d in self.store.list_deploys(None, now - (maxw + VERDICT_LATE_H + 24) * 3_600_000):
+            by_fn.setdefault((d["profile"], d["function"]), []).append(d)          # newest first
+        fresh = 0
+        for (prof, fn), ds in by_fn.items():
+            for i, d in enumerate(ds):
+                newer = ds[i - 1]["deployed_at"] if i else None
+                for w in VERDICT_WINDOWS_H:
+                    due = d["deployed_at"] + w * 3_600_000
+                    if now < due or (prof, fn, d["deployed_at"], w) in done:
+                        continue
+                    late = now - due > VERDICT_LATE_H * 3_600_000
+                    if newer and newer < due:                     # redeployed inside the window: no clean verdict
+                        self._w("INSERT OR REPLACE INTO deploy_verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (prof, fn, d["deployed_at"], w, now, "superseded", d.get("kind") or "", 0, 0, 0, 0,
+                                 "redeployed before this window ended", 0))
+                        continue
+                    imp = self.deploy_check(d, w)
+                    if not imp:
+                        v, bb, ab, cb, ca, det = "no history", 0, 0, 0, 0, "not enough log history before the deploy"
+                    else:
+                        b, a = imp["before"], imp["after"]
+                        bb, ab = b["error"] + b["suspect"], a["error"] + a["suspect"]
+                        cb, ca = b.get("invocations") or 0, a.get("invocations") or 0
+                        v = imp["verdict"]
+                        if v == "clean" and not ca:
+                            v = "no runs"
+                        pats = [p for p in imp.get("patterns") or [] if p["status"] == "new" or p["after"] > p["before"]][:3]
+                        det = "; ".join(f"{p['etype']}: {p['sig'][:90]} ({p['before']}->{p['after']})" for p in pats)
+                        al = self._q("SELECT task_id FROM deploy_alerts WHERE profile=? AND function=? AND deployed_at=?",
+                                     (prof, fn, d["deployed_at"]))
+                        if al and al[0][0]:
+                            det = (det + "; " if det else "") + f"task #{al[0][0]}"
+                    self._w("INSERT OR REPLACE INTO deploy_verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (prof, fn, d["deployed_at"], w, now, v, d.get("kind") or "", bb, ab, cb, ca, det[:600],
+                             0 if late else 1))
+                    if not late:
+                        fresh += 1
+                        self.event("warning" if v in VERDICT_BAD else "info", "deploy", fn,
+                                   f"{prof}: {w}h after the {_day(d['deployed_at'])} deploy: {v} (errors+hidden "
+                                   f"{bb} -> {ab}, calls {cb} -> {ca}){' - ' + det if det else ''}"[:400])
+        if fresh and VERDICT_EMAIL and self.drafts:
+            try:
+                self.verdict_draft()
+            except Exception as ex:
+                self.event("warning", "quality", "deploy_verdicts", f"draft not written: {type(ex).__name__}: {ex}"[:250])
+        self._w("DELETE FROM deploy_verdicts WHERE deployed_at < ?", (now - VERDICT_KEEP_DAYS * DAY_MS,))
+        return fresh
+
+    def verdict_line(self, r):
+        prof, fn, dat, w, at, v, kind, bb, ab, cb, ca, det = r[:12]
+        return (f"- {prof} / {fn} ({kind or 'code'}, deployed {_day(dat)}) {w}h after: {v.upper() if v in VERDICT_BAD else v}"
+                + ("" if v == "no history" else f" - errors+hidden {bb} -> {ab}, calls {cb} -> {ca}") + (f". {det}" if det else ""))
+
+    def verdict_draft(self):
+        """Today's pushed verdicts as one Gmail draft to you (a new one if you already dismissed / sent today's)."""
+        day = time.strftime("%Y-%m-%d")
+        start = int(time.mktime(time.strptime(day, "%Y-%m-%d")) * 1000)
+        with self.drafts.lock:
+            prev = self.drafts.db.execute("SELECT MAX(updated) FROM drafts WHERE source='deploy_verdicts' AND ref LIKE ? "
+                                          "AND status != 'ready'", (day + "%",)).fetchone()[0]
+        since = max(start, prev or 0)
+        rows = self._q("SELECT * FROM deploy_verdicts WHERE pushed=1 AND at > ? ORDER BY deployed_at DESC, window_h",
+                       (since,))
+        bad = [r for r in rows if r[5] in VERDICT_BAD]
+        rest = [] if VERDICT_EMAIL_ONLY_BAD else [r for r in rows if r[5] not in VERDICT_BAD]
+        if not bad and not rest:
+            return None
+        body = [f"Deploy verdicts from the tower, {time.strftime('%a %d %b %H:%M')} (updated as more come in; "
+                "draft to you only, nothing was sent).", ""]
+        if bad:
+            body += ["NEEDS A LOOK"] + [self.verdict_line(r) for r in bad] + [""]
+        if rest:
+            body += ["OTHER DEPLOYS"] + [self.verdict_line(r) for r in rest] + [""]
+        body.append("Before/after windows are equal length; 'no runs' = nothing ran after the deploy yet, so it "
+                    "isn't proven. Details: dashboard Deploys tab, or ask Claude \"did my fix work\".")
+        subj = f"Deploy verdicts {time.strftime('%d %b')}: {len(bad)} need a look, {len(rows) - len(bad)} ok"
+        return self.drafts.note_to_self(subj, "\n".join(body), "deploy_verdicts", f"{day}#{since}")
+
+    def verdicts(self, hours=72):
+        rows = self._q("SELECT * FROM deploy_verdicts WHERE at >= ? AND verdict != 'superseded' ORDER BY at DESC LIMIT 200",
+                       (_now() - int(hours * 3_600_000),))
+        keys = ["profile", "function", "deployed_at", "window_h", "at", "verdict", "kind", "bad_before", "bad_after",
+                "calls_before", "calls_after", "detail", "pushed"]
+        return [dict(zip(keys, r)) for r in rows]
+
     # ---------------------------------------------------------------- report
     def text(self):
         s = self.score(self.outcomes())
@@ -675,6 +782,8 @@ class Quality(threading.Thread):
         out.append(f"SWEEPS 7d: {sw[0] or 0} bug class(es) swept, {sw[1] or 0} candidate lines, {sw[2] or 0} same-bug "
                    f"locations (sweep_results)")
         al = self._q("SELECT profile, function, verdict, at, task_id FROM deploy_alerts WHERE at >= ? ORDER BY at DESC", (since,))
+        vr = self._q("SELECT verdict, COUNT(*) FROM deploy_verdicts WHERE at >= ? AND pushed=1 GROUP BY verdict", (since,))
+        out.append("DEPLOY VERDICTS 7d (pushed): " + (", ".join(f"{v} {n}" for v, n in vr) or "none"))
         out.append(f"DEPLOY ALERTS 7d: {len(al)}" + "".join(f"\n  {_day(at)} {p} {f}: {v} (task #{t})" for p, f, v, at, t in al[:5]))
         if self.last_error:
             out.append(f"  last error: {self.last_error}")
@@ -708,6 +817,10 @@ class Quality(threading.Thread):
             return {"id": self.start_sweep(q["profile"], q["etype"], q.get("sig", ""))}
         if path == "/api/quality/sweeps":
             return {"text": self.sweeps_text(int(q.get("n") or 5))}
+        if path == "/api/quality/verdicts":
+            if q.get("run"):
+                self.push_verdicts()
+            return {"rows": self.verdicts(float(q.get("hours") or 72))}
         if path == "/api/quality/deploys":
             return {"alerted": self.check_deploys()}
         return {"error": "unknown"}
@@ -721,6 +834,7 @@ class Quality(threading.Thread):
                     if time.time() - self.last["alert"] >= ALERT_EVERY_S:
                         self.last["alert"] = time.time()
                         self.check_deploys()
+                        self.push_verdicts()
                     lt = time.localtime()
                     day = time.strftime("%Y-%m-%d", lt)
                     if lt.tm_hour == SWEEP_HOUR and self.last["sweep_day"] != day:

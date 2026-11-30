@@ -26,7 +26,9 @@
 - **Fix an error**: `fix_brief(profile, function)` = error, preceding logs, failing code, runs + a local diagnosis in one call.
 - **Small edits**: `local_draft_change(path, start_line, end_line, instruction)` lets the local model write the
   change and returns a diff; review it, then the same call with `apply=True` writes it. Write complex logic yourself.
-- **Tests / checks**: `local_run(command, repo)` (pytest, local_tests, py_compile, npm test…) returns only failures.
+- **Tests / checks**: `local_run(command, repo)` (pytest, local_tests, py_compile, npm test…) returns only failures,
+  compared with a saved baseline of known failures per repo + command: only NEW failures are reported (first run saves
+  it; fixed tests drop out). `baseline="save"` after fixing / accepting failures, `baseline="off"` to see everything.
 - **Commit message**: `draft_commit_message(repo)` (drafts only, never commits).
 - **One function, not the whole file**: `outline(file)` = signatures only; `get_symbol(name, repo)` = that function's source.
   `repo_map(repo, focus="...")` = only the files relevant to the task.
@@ -85,6 +87,15 @@
   proposed tasks and drafts a notes email to the attendees (Gmail draft).
 - Client chats start with `client_status(client)`: the daily STATUS.md (asked/owed, waiting on client, built but not
   deployed, deploy problems, next step) instead of re-reading old docs.
+
+## Not deployed + deploy verdicts
+- `not_deployed(client)` (more_tools; Clients tab box "Not deployed yet"; also in STATUS.md and the morning brief):
+  per repo, commits not pushed, branches ahead of the deploy branch (pushed or local only), uncommitted files. Tower
+  scans every 30 min (git fetch = remote refs only). Settings at the top of `new_app/aws_repos.py` (`DEPLOY_BRANCH`
+  for repos that don't deploy from origin/HEAD).
+- 6 h and 24 h after each Lambda deploy the tower stores the before/after verdict per function, shows it (event +
+  Deploys tab "Verdicts pushed to you") and keeps ONE Gmail draft to the user per day, "Deploy verdicts <date>"
+  (never sent). Settings `VERDICT_*` in aws_quality.py. Bad deploys still become a task (deploy alert).
 
 ## Rules
 - Keep `old_app` and `new_app` in sync for shared fixes; they differ only in port (8765/8766), the local

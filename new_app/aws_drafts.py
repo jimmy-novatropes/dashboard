@@ -37,6 +37,7 @@ EXAMPLE_CHARS = 1200
 THREAD_CHARS = 8000                  # the thread being answered
 COMPOSE_SCOPE = "https://www.googleapis.com/auth/gmail.compose"
 GMAIL_DRAFTS = True                  # False = email drafts stay on the dashboard only
+NOTE_SOURCES = ("deploy_verdicts",)  # notes to the user (not client mail): never used to learn his voice
 KEEP_DAYS = 60                       # drafts marked sent / dismissed are deleted after this
 
 STOP = set("the and for with that this from have what when will would could should about your our you are was were "
@@ -371,6 +372,35 @@ class Drafts:
         self._set(did, gmail_draft_id=gid, to_addr=to, cc=cc, subject=msg["Subject"], error="")
         return gid
 
+    def note_to_self(self, subject, body, source, ref):
+        """A plain note to the user (deploy verdicts...): no model, no history check. Updates the 'ready' draft with
+        the same source + ref, else makes a new one; Gmail draft addressed to him - never sent."""
+        own = self.archive.owner
+        r = self._q("SELECT id FROM drafts WHERE source=? AND ref=? AND status='ready' ORDER BY id DESC LIMIT 1",
+                    (source, ref)).fetchone()
+        if r:
+            did = r[0]
+            self._set(did, subject=subject, body=body, original=body)
+        else:
+            did = self._q("INSERT INTO drafts(created, updated, client, channel, to_addr, cc, subject, thread_id, intent, "
+                          "original, body, report, status, source, ref) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (_now_ms(), _now_ms(), "", "email", own, "", subject, "", subject, body, body,
+                           json.dumps({"note": "note to you from the tower - not history-checked"}), "ready", source,
+                           ref)).lastrowid
+        if GMAIL_DRAFTS and own:
+            try:
+                self.to_gmail(did)
+            except Exception as ex:
+                if self._row(did)["gmail_draft_id"]:        # deleted / sent in Gmail meanwhile: make a new one
+                    self._set(did, gmail_draft_id="")
+                    try:
+                        self.to_gmail(did)
+                    except Exception as ex2:
+                        self._set(did, error=f"Gmail: {type(ex2).__name__}: {ex2}"[:300])
+                else:
+                    self._set(did, error=f"Gmail: {type(ex).__name__}: {ex}"[:300])
+        return did
+
     # ---------------------------------------------------------------- reading / updating
     def list(self, status="", client="", limit=50):
         sql, p = "SELECT id FROM drafts WHERE 1=1", []
@@ -461,7 +491,7 @@ def _install_voice(cls):
     def learn_edit(self, did, sent, how):
         """Remember what the user changed between the draft and what he actually sent / saved."""
         d = self._row(did)
-        if not d or not sent or _norm(sent) == _norm(d["body"]):
+        if not d or not sent or _norm(sent) == _norm(d["body"]) or d.get("source") in NOTE_SOURCES:
             return False
         self._edits_table()
         if self._q("SELECT 1 FROM draft_edits WHERE draft_id=? AND how=?", (did, how)).fetchone():

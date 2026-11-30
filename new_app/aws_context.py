@@ -60,6 +60,7 @@ REPO_CLIENTS = True                      # also treat client repo folders withou
 SKIP_REPO_FOLDERS = {"dashboard", "claude outputs", "general_assets", "google_home_anylist", "hs_app_property_history",
                      "new-repo.ps1", "folder list.py"}
 AUTO_RULE_MIN = 3                        # a domain filed to one client by the model this often (and never elsewhere) -> rule
+TOWER_NOTE_SUBJECTS = ("Deploy verdicts",)   # drafts the tower writes to you: never archived as client mail
 GENERIC_DOMAINS = {"gmail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "live.com", "aol.com",
                    "hubspot.com", "stripe.com", "google.com", "fireflies.ai", "thryv.com", "keap.com", "slack.com"}
 ASK_MAX_FILES = 12                       # files (besides SUMMARY.md) the tower's model reads per question
@@ -122,6 +123,7 @@ class Archive(threading.Thread):
         self.on_mail = None          # f(key, client) after a mail thread is archived (drafts: learn from sent replies)
         self.on_meeting = None       # f(key, client, transcript, people) after a meeting is archived (follow-up pack)
         self.after_run = None        # f() after each incremental run (drafts: voice profile upkeep)
+        self.repo_state = None       # f(client) -> text from the not-deployed tracker (aws_repos)
         self.status_inputs = None    # f(client) -> text: open tasks, deploys, drafts (from the dashboard) for STATUS.md
 
     # ---------------------------------------------------------------- small helpers
@@ -365,6 +367,8 @@ class Archive(threading.Thread):
             ext = self.external(people)
             if ext and all(any(s in a for s in SKIP_SENDERS) for a in ext):
                 continue
+            if not ext and subject.startswith(TOWER_NOTE_SUBJECTS):
+                continue                                              # the tower's own notes to you (deploy verdicts)
             items.append({"key": key, "kind": "email", "subject": subject or "(no subject)", "people": sorted(people),
                           "ext": ext, "parts": parts, "first": min(p["at"] for p in parts), "last": last,
                           "head": f"EMAIL subject: {subject} | people: {', '.join(ext)[:300]}",
@@ -563,6 +567,14 @@ class Archive(threading.Thread):
                 f"{len(changed)} changed/uncommitted file(s)" + (": " + ", ".join(l[3:] for l in changed[:8]) if changed else "")
                 + "\nRecent commits:\n" + git("log", "-6", "--format=%cs %h %s"))
 
+    def _tracker_state(self, client):
+        if not self.repo_state:
+            return ""
+        try:
+            return self.repo_state(client) or ""
+        except Exception:
+            return ""
+
     def rebuild_status(self, client):
         d = self.client_dir(client)
         sp = os.path.join(d, "SUMMARY.md")
@@ -580,7 +592,7 @@ class Archive(threading.Thread):
             "deploy problems; Open questions (only real ones); Next step. Cite brief file names in brackets where the "
             "brief does. Facts only from the inputs. Plain markdown, no preamble.",
             f"CLIENT BRIEF (from emails + meetings):\n{brief}\n\nDASHBOARD (tasks, deploys, drafts):\n{extra[:8000]}"
-            f"\n\nREPO STATE:\n{self._git_state(client)}", max_tokens=3500, kind=MODEL_KIND)
+            f"\n\nREPO STATE:\n{self._git_state(client)}\n{self._tracker_state(client)}", max_tokens=3500, kind=MODEL_KIND)
         text = str(text).strip()
         if len(text) < 80:
             self.set_meta(f"status_error:{client}", "empty answer")

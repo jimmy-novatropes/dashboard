@@ -1606,6 +1606,15 @@ def draft_message(client: str, intent: str = "", channel: str = "email", to: str
 
 @tool()
 @guard
+def not_deployed(client: str = "", refresh: bool = False) -> str:
+    """Work that hasn't reached the deploy branch, per client repo (tower scan every 30 min): commits not pushed,
+    branches ahead of main (pushed or local only), uncommitted files. client="" = every repo with something pending."""
+    r = api("/api/repos/undeployed", client=client, as_text=1, refresh=1 if refresh else "")
+    return r.get("error") or r.get("text") or "No data yet."
+
+
+@tool()
+@guard
 def voice_profile(rebuild: bool = False) -> str:
     """The style guide the tower drafts with (how the user writes, built from his sent mail + his edits to drafts).
     rebuild=True rebuilds it now (it also rebuilds weekly and after every 8 edits)."""
@@ -2651,6 +2660,76 @@ _SAFE_CMDS = [["pytest"], ["python", "-m", "pytest"], ["python", "-m", "py_compi
 _BAD_CHARS = _re.compile(r"[;&|<>`$\n\r]")
 
 
+# Known-failing test baseline: local_run remembers which tests already failed per repo + command and reports only
+# NEW failures (fixed ones drop out of the baseline, so they count as new if they break again).
+TEST_BASELINE_FILE = os.path.join(HERE, "test_baseline.json")    # git-ignored, one per machine
+TEST_CMDS = [["pytest"], ["python", "-m", "pytest"], ["py", "-m", "pytest"], ["python3", "-m", "pytest"],
+             ["python", "-m", "unittest"], ["npm", "test"], ["npm", "run", "test"], ["node", "--test"]]
+_FAIL_RX = [_re.compile(r"^(?:FAILED|ERROR) (\S+::.+?|\S+\.py)(?: - .*)?$"),           # pytest short summary
+            _re.compile(r"^(\S+::\S+) (?:FAILED|ERROR)\b"),                             # pytest -v
+            _re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.]+\))"),                           # unittest
+            _re.compile(r"^not ok \d+ - (.+?)\s*(?:#.*)?$"),                             # node --test / TAP
+            _re.compile(r"^\s*[✕×] (.+?)(?: \(\d+ ?ms\))?$")]                           # jest
+
+
+def _is_test_cmd(argv):
+    return any(argv[:len(p)] == p for p in TEST_CMDS) or (len(argv) >= 2 and argv[0] in ("python", "python3", "py")
+                                                         and argv[1] not in ("-m",))
+
+
+def _failed_tests(text):
+    out = set()
+    for line in text.splitlines():
+        line = line.rstrip()
+        for rx in _FAIL_RX:
+            m = rx.match(line)
+            if m:
+                out.add(m.group(1).strip()[:300])
+                break
+    return out
+
+
+def _baseline(real, argv, text, code, mode):
+    """Compare this run's failures with the saved baseline. Returns (note lines, new failures, quiet) - quiet = only
+    known failures, so the long output can be skipped. mode: '' (auto), 'save' (reset to this run), 'off'."""
+    if mode == "off" or not _is_test_cmd(argv):
+        return [], None, False
+    fails = _failed_tests(text)
+    if code and not fails:
+        return ["(Baseline: couldn't read test names from this output - nothing compared.)"], None, False
+    try:
+        base = json.load(open(TEST_BASELINE_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        base = {}
+    key = os.path.normcase(os.path.abspath(real)) + " | " + " ".join(argv)
+    day = time.strftime("%Y-%m-%d")
+    entry = base.get(key)
+
+    def save(f, since):
+        base[key] = {"fails": sorted(f), "since": since, "last_run": day}
+        try:
+            with open(TEST_BASELINE_FILE, "w", encoding="utf-8") as fh:
+                json.dump(base, fh, indent=1)
+        except OSError:
+            pass
+    if mode == "save" or entry is None:
+        save(fails, day)
+        why = "Baseline saved" if mode == "save" else "First run of this command here: baseline saved"
+        return [f"{why}: {len(fails)} failing test(s) now count as known" + (" - " + ", ".join(sorted(fails)[:15]) if fails else "")
+                + ". Later runs report only NEW failures (local_run(..., baseline='save') resets it, 'off' shows all)."], \
+            set(fails), False
+    known = set(entry.get("fails") or [])
+    new, fixed, still = fails - known, known - fails, fails & known
+    save(known - fixed, entry.get("since") or day)
+    note = [f"Baseline (known failures since {entry.get('since')}): {len(still)} known still failing (ignore), "
+            f"{len(new)} NEW, {len(fixed)} fixed (dropped from the baseline)."]
+    if new:
+        note.append("NEW failures: " + "; ".join(sorted(new)[:25]))
+    if fixed:
+        note.append("Fixed: " + "; ".join(sorted(fixed)[:15]))
+    return note, new, not new
+
+
 def _allowed(argv):
     if any(argv[:len(p)] == p for p in _SAFE_CMDS):
         return True
@@ -2660,10 +2739,12 @@ def _allowed(argv):
 
 @tool()
 @guard
-def local_run(command: str, repo: str, timeout_s: int = 600, job_id: str = "") -> str:
+def local_run(command: str, repo: str, timeout_s: int = 600, job_id: str = "", baseline: str = "") -> str:
     """Run a safe check on the laptop (pytest, python -m pytest/unittest/py_compile, python <test
     script>, npm test/lint, node --test, git status, serverless print) and get only the result and
-    failures. No shell operators."""
+    failures. No shell operators. Test runs are compared with a saved baseline of known failures per
+    repo + command and only NEW failures are reported (first run saves it). baseline='save' resets it
+    to this run (after you fix or accept failures), baseline='off' shows everything."""
     if job_id:
         j = _wait_job(job_id, seconds=50)
         if j.get("status") == "running":
@@ -2688,14 +2769,20 @@ def local_run(command: str, repo: str, timeout_s: int = 600, job_id: str = "") -
         return f"Timed out after {timeout_s}s."
     text = (r.stdout + b"\n" + r.stderr).decode("utf-8", errors="replace").strip()
     head = f"`{command}` in {real}: exit code {r.returncode} ({time.time() - t0:.0f}s, {len(text.splitlines())} lines of output)"
+    note, new, quiet = _baseline(real, argv, text, r.returncode, (baseline or "").strip().lower())
+    if quiet:                       # only known failures: no need to read the output
+        tail = [l for l in text.splitlines() if _re.search(r"\d+ (passed|failed)|Ran \d+ tests?|^# (pass|fail) \d+|^Tests?:", l)][-2:]
+        return finish([head, *note, "No new failures.", *tail])
     if len(text) <= 3000:
-        return finish([head, "```", text, "```"])
+        return finish([head, *note, "```", text, "```"])
     keylines = [l for l in text.splitlines() if _re.search(r"FAILED|ERROR|Error|Traceback|assert|passed|failed", l)][-25:]
+    if new:                         # keep the key lines about new failures (and the totals), drop known ones
+        keylines = [l for l in text.splitlines() if any(n in l for n in new) or _re.search(r"\d+ (passed|failed)", l)][-25:] or keylines
     try:
         jid, ans, err = _tower_job("run", text[-60000:], f"Command: {command} (exit code {r.returncode})")
     except FeedDown:
         jid, ans, err = None, None, "tower unreachable"
-    out = [head]
+    out = [head, *note]
     if ans:
         out += ["Summary (local model):", ans]
     elif jid:

@@ -84,6 +84,7 @@ import aws_quality  # noqa: E402  (triage outcomes + eval, diff review, bug-clas
 import aws_personal  # noqa: E402  (personal tasks + background Ollama research, personal.db)
 import aws_drafts  # noqa: E402  (history-checked client drafts: Gmail drafts + Drafts tab)
 import aws_context  # noqa: E402  (client mail + meeting archive in each repo's _context folder)
+import aws_repos  # noqa: E402  (not-deployed tracker: unpushed / unmerged / uncommitted work per client repo)
 import aws_claude_plan  # noqa: E402  (Claude plan usage, all models: session logs on tower + laptop)
 import aws_research  # noqa: E402  (web research: Ollama web search + fetch, cloud model writes a cited report)
 DAY_MS = 86_400_000
@@ -1477,6 +1478,8 @@ def brief_context(store, workers, cfg):
                        + (f" | tower triage: {a.get('verdict')}: {str(a.get('summary') or a.get('cause') or '')[:200]}" if a else ""))
     green = [c["profile"] for c in cards if c.get("status") == "green"]
     out.append(f"\n## GREEN (quiet): {', '.join(green) or 'none'}")
+    if REPOS and REPOS.short():
+        out.append("\n## " + REPOS.short()[:900])
     if TASKS:
         today = time.strftime("%Y-%m-%d")
         prop = TASKS.list("proposed")
@@ -2253,6 +2256,7 @@ QUALITY = None
 HEALTH = None
 PLAN = None           # Claude plan usage (aws_claude_plan)
 CONTEXT = None        # client mail + meeting archive (aws_context)
+REPOS = None          # not-deployed tracker (aws_repos)
 DRAFTS = None         # history-checked client drafts (aws_drafts)
 DRAIN = None
 PREFS = None
@@ -2734,6 +2738,10 @@ def make_handler(store, workers, cfg):
                 return self.json(BRIEF.latest())
             if u.path.startswith("/api/context/"):
                 return self.context_get(u.path, q)
+            if u.path.startswith("/api/repos/"):
+                if not REPOS:
+                    return self.json({"error": "repo tracker not loaded"})
+                return self.json(REPOS.api(u.path, q))
             if u.path.startswith("/api/drafts"):
                 if not DRAFTS:
                     return self.json({"error": "drafts not loaded"})
@@ -3034,7 +3042,7 @@ tr.click:hover{background:var(--bg);cursor:pointer}
 <main>
  <div id="v-clients" class="view on">
   <p class="help">Status of every client at a glance: <b style="color:var(--err)">red</b> = something is broken (jobs not running, regressions, alarms, server errors, syncs that did nothing), <b style="color:var(--sus)">amber</b> = worth a look, <b style="color:var(--ok)">green</b> = all quiet. Click a client to open its errors; "report" opens a printable health report.</p>
-  <div id="clientBrief"></div><div id="clientCards" class="cards"></div><div id="clientSleep"></div></div>
+  <div id="clientBrief"></div><div id="clientRepos"></div><div id="clientCards" class="cards"></div><div id="clientSleep"></div></div>
  <div id="v-tasks" class="view">
   <p class="help">Your tasks and follow-ups, kept on the tower in <b>tasks.db</b> (separate from the 24h error cache; never cleaned up, never synced anywhere). Add them by hand, with "+ task" on a pattern, or ask Claude: <i>"look at my task list and my emails from the last 2 days and add the new tasks"</i>. From emails only the request, the reason and any links are stored. Click a row for details.</p>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
@@ -3120,6 +3128,7 @@ tr.click:hover{background:var(--bg);cursor:pointer}
  <div id="v-deploys" class="view">
   <p class="help">Each Lambda deploy (code change) or settings change, with errors + hidden errors in equal windows before and after it — per invocation when Lambda REPORT lines are available. Click a row to see that function's logs since the deploy. Add <code>git &lt;commit&gt;</code> to a function's description to show its version.</p>
   <div class="row" style="margin-bottom:10px"><label>Compare windows of <select id="dWin"><option value="1">1 hour</option><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="72">3 days</option></select></label></div>
+  <div id="depVerdicts"></div>
   <table><thead><tr><th>Deployed</th><th>Profile</th><th>Function</th><th>Change</th><th class="num">Calls before → after</th><th class="num">Errors+hidden before → after</th><th class="num">Rate change</th><th>Patterns</th><th>Verdict</th></tr></thead>
   <tbody id="depBody"></tbody></table></div>
  <div id="v-schedules" class="view">
@@ -3295,7 +3304,13 @@ async function refresh(newIds,force){
 }
 const VERDICT={fixed:['--ok','fixed'],better:['--ok','better'],clean:['--ok','clean'],'no change':['--mute','no change'],
   'too early':['--mute','too early'],worse:['--err','worse'],'new errors':['--err','new errors']};
+async function loadVerdicts(){try{
+  const r=await getJ('/api/quality/verdicts?hours=48'), rows=(r.rows||[]).filter(x=>x.pushed);
+  $('depVerdicts').innerHTML=rows.length?`<details class="ev ${rows.some(x=>['worse','new errors'].includes(x.verdict))?'error':'info'}" style="padding:8px 12px;margin-bottom:10px"><summary><b>Verdicts pushed to you (48h)</b> — ${rows.length} check(s) 6h / 24h after deploys; also in today's Gmail draft "Deploy verdicts"</summary><ul style="margin:6px 0 0 18px;padding:0;font-size:13px">${rows.map(x=>{const v=VERDICT[x.verdict]||['--mute',x.verdict];
+    return `<li>${ago(x.at)} · <b>${esc(x.profile)}</b> ${esc(x.function)} · ${x.window_h}h after ${new Date(x.deployed_at).toLocaleString()}: <b style="color:var(${v[0]})">${esc(x.verdict)}</b> · errors+hidden ${x.bad_before} → ${x.bad_after}, calls ${x.calls_before} → ${x.calls_after}${x.detail?` · <span class="small">${esc(x.detail)}</span>`:''}</li>`}).join('')}</ul></details>`:'';
+}catch(e){}}
 async function loadDeploys(){
+  loadVerdicts();
   const p=new URLSearchParams(); if($('fProfile').value)p.set('profile',$('fProfile').value);
   p.set('hours',$('fHours').value||'8760'); p.set('window_hours',$('dWin').value);
   const rows=await getJ('/api/deploys?'+p);
@@ -3687,8 +3702,21 @@ async function loadBrief(refresh){
   $('briefBox').ontoggle=()=>{BRIEF_OPEN=$('briefBox').open};
   if(b.busy)setTimeout(()=>loadBrief(false),8000);
 }
+async function loadUndeployed(refresh){try{
+  const r=await getJ('/api/repos/undeployed'+(refresh?'?refresh=1':'')), rows=r.rows||[], age=t=>t?ago(t*1000):'?';
+  if(!rows.length){$('clientRepos').innerHTML='';return}
+  const open=$('clientRepos').querySelector('details')?.open;
+  $('clientRepos').innerHTML=`<details class="ev suspect" style="padding:8px 12px;margin-bottom:10px"${open?' open':''}><summary><b>Not deployed yet</b> — ${rows.length} repo(s) with work that isn't on the deploy branch <span class="small" style="color:var(--mute)">(scanned ${r.at?age(r.at):'—'}${r.busy?', rescanning…':''}) · <a id="undRefresh">rescan</a></span></summary>
+   <table style="margin-top:6px"><tbody>${rows.map(x=>`<tr><td style="white-space:nowrap"><b>${esc(x.repo)}</b><br><span class="small">on ${esc(x.branch||'?')}</span></td><td class="small">${[
+     ...x.unpushed.map(u=>`${u.n} commit(s) on <b>${esc(u.branch)}</b> not pushed (oldest ${age(u.oldest)})`),
+     ...x.unmerged.map(u=>`<b>${esc(u.branch)}</b>: ${u.n} commit(s) ahead of ${esc(x.deploy_ref||'main')} — ${u.where==='pushed'?'pushed, not merged':'local only'} (last ${age(u.last)})`),
+     x.dirty?`${x.dirty} uncommitted file(s)${x.dirty_oldest?` (oldest change ${age(x.dirty_oldest)})`:''}: ${esc(x.dirty_files.join(', '))}${x.dirty>x.dirty_files.length?' …':''}`:'',
+     x.fetch_error?`<span style="color:var(--mute)">fetch failed: ${esc(x.fetch_error)}</span>`:'',
+     x.error?`<span style="color:var(--err)">scan error: ${esc(x.error)}</span>`:''].filter(Boolean).join('<br>')}</td></tr>`).join('')}</tbody></table></details>`;
+  const a=$('undRefresh'); if(a)a.onclick=ev=>{ev.preventDefault();ev.stopPropagation();loadUndeployed(true)};
+}catch(e){}}
 async function loadClients(){
-  const all=await getJ('/api/ops/clients'); loadPrefs(); loadBrief(false);
+  const all=await getJ('/api/ops/clients'); loadPrefs(); loadBrief(false); loadUndeployed();
   const tc=await getJ('/api/tasks/counts').catch(()=>({})); $('n-tasks').textContent=Object.values(tc).reduce((s,x)=>s+x.open,0)||'';
   getJ('/api/personal/counts').then(pc=>$('n-personal').textContent=pc.open||'').catch(()=>{});
   getJ('/api/drafts?status=ready&limit=1').then(dc=>$('n-drafts').textContent=(dc.counts||{}).ready||'').catch(()=>{});
@@ -4051,6 +4079,10 @@ def main():
         out += [f"- #{x['id']} {x['channel']}: {(x.get('subject') or x.get('intent') or '')[:80]}" for x in DRAFTS.list("ready", client, 10)]
         return "\n".join(out)
     CONTEXT.status_inputs = status_inputs
+    global REPOS
+    REPOS = aws_repos.Undeployed(CONTEXT.root, print, HEALTH.event)
+    REPOS.start()
+    CONTEXT.repo_state = REPOS.text
     print(f"Drafts: on (Gmail drafts {'allowed' if DRAFTS.gmail_can_draft() else 'need GMAIL_SIGN_IN again'})")
     print(f"Client context archive: {'on' if CONTEXT.enabled else 'off'} -> {CONTEXT.root}")
     global PRCLOSE
@@ -4150,6 +4182,7 @@ def main():
     global QUALITY
     QUALITY = aws_quality.Quality(LLM, store, TASKS, cfg, HERE, AIJOBS,
                                   lambda d, win: deploy_check(store, workers, d, win), HEALTH.event)
+    QUALITY.drafts = DRAFTS
     QUALITY.start()
     st = LLM.check(force=True)
     print("Local model:", st["detail"])
