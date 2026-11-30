@@ -144,6 +144,7 @@ class Archive(threading.Thread):
         except Exception:
             cl = set()
         cl |= set(self.config_clients)
+        cl |= {k for k, v in REPO_ALIASES.items() if os.path.isdir(os.path.join(self.root, v))}   # e.g. praxis
         if REPO_CLIENTS:
             norm = lambda x: re.sub(r"[^a-z0-9]", "", re.sub(r"_\d+$", "", x.lower()))
             known = {norm(c) for c in cl} | {norm(v) for v in REPO_ALIASES.values()}
@@ -699,10 +700,10 @@ class Archive(threading.Thread):
                     self.prune()
                 if self.meta("backfill_done") is not None:
                     learned = self.learn_rules()
-                    if learned or self.meta("refile_v1") is None:
+                    if learned or self.meta("refile_v2") is None:
                         self.progress = "re-filing unsorted mail"
                         moved = self.refile_unsorted()
-                        self.set_meta("refile_v1", json.dumps({"at": _now_ms(), "moved": moved, "learned": learned}))
+                        self.set_meta("refile_v2", json.dumps({"at": _now_ms(), "moved": moved, "learned": learned}))
                         self.progress = ""
                 if self.meta("backfill_done") is not None and time.strftime("%H:%M") >= STATUS_AT \
                         and self.meta("status_day") != time.strftime("%Y-%m-%d"):
