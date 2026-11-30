@@ -26,7 +26,8 @@ BRANCH_DAYS = 45                         # branches ahead of the deploy branch: 
 DEPLOY_BRANCH = {}                       # repo folder -> deploy branch when it isn't origin/HEAD, e.g. {"stellaromics": "prod"}
 SKIP_FOLDERS = {"dashboard", "claude outputs", "general_assets", "google_home_anylist", "hs_app_property_history"}
 IGNORE_PATH_PREFIXES = ("_context/", "graphify-out/", ".idea/", "claude outputs/", ".serverless/", "node_modules/")
-IGNORE_PATH_RX = r"(^|/)(__pycache__/|\.pytest_cache/|~\$)|\.pyc$|(^|/)\.env$"   # never count these either
+IGNORE_PATH_RX = (r"(^|/)(__pycache__/|\.pytest_cache/|~\$|claude outputs/|_context/|_reports/|_runs/)|\.pyc$|(^|/)\.env$"
+                  r"|\.(xlsx|xls|csv|pdf|docx|zip|png|jpg)$")      # anywhere in the path; data files never count   # never count these either
 CODE_EXT = (".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".json", ".yml", ".yaml", ".sql", ".sh", ".ps1",
             ".toml", ".cfg", ".ini", ".txt", ".md")   # NEW (untracked) files count only with these; data files (xlsx, csv...) don't
 MAX_FILES_SHOWN = 8
