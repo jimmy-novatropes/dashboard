@@ -1,0 +1,11 @@
+# added by scaffold v2
+.env
+__pycache__/
+*.pyc
+.serverless/
+node_modules/
+_context/
+_reports/
+_runs/
+*.csv
+*.xlsx

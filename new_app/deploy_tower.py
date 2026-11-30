@@ -21,11 +21,11 @@ import urllib.request
 COMMIT = True                           # commit COMMIT_PATHS locally (if changed)
 PUSH = False                            # True = also git pull --rebase + git push to GitHub
 COMMIT_MESSAGE = ""                     # "" = automatic ("Update: <changed files>"); or write your own
-COMMIT_PATHS = [".gitignore", "CLAUDE.md", "new_app", "old_app", "logging_kit", "backup_ai", "claude_on_ollama.py", "claude_panes.py", "setup_token_savers.py", "setup_graphify.py", "tools"]   # never config.json / *.db (git-ignored)
+COMMIT_PATHS = [".gitignore", "CLAUDE.md", "new_app", "old_app", "logging_kit", "backup_ai", "claude_on_ollama.py", "claude_panes.py", "setup_token_savers.py", "setup_graphify.py", "tools", "scaffold"]   # never config.json / *.db (git-ignored)
 COMMIT_TRAILER = ("Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n"
                   "Claude-Session: https://claude.ai/code/session_011KCTv4MMSvGb1qCJvzuc34")
 CHECK_FILES = ["aws_error_feed.py", "aws_tasks.py", "aws_local.py", "aws_ops.py", "aws_health.py",
-               "aws_prefs.py", "aws_infra.py", "aws_intake.py", "aws_brief.py", "aws_research.py", "aws_updates.py", "aws_quality.py", "aws_context.py", "aws_drafts.py", "aws_repos.py", "mcp_server.py"]
+               "aws_prefs.py", "aws_infra.py", "aws_intake.py", "aws_brief.py", "aws_research.py", "aws_updates.py", "aws_quality.py", "aws_context.py", "aws_drafts.py", "aws_repos.py", "aws_waiting.py", "aws_reports.py", "aws_repocheck.py", "mcp_server.py"]
 GMAIL_SIGN_IN = True                # True ONCE: opens the browser to allow Gmail read + create drafts (intake, archive, drafts)
 INTAKE_RUN_NOW = False                  # True = run the daily intake for yesterday after the restart (to test it)
 INTAKE_PACKAGES = {"google.auth": "google-auth", "google_auth_oauthlib": "google-auth-oauthlib",

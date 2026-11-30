@@ -568,6 +568,9 @@ class PCache:
 
 
 # Single-shot templates (laptop-side tools choose one by name)
+READ_MAX_TOKENS = 2500          # local_read / local_git answers (gpt-oss spends part on reasoning; 900 cut 40-77% off)
+READ_MAP_MAX_TOKENS = 1200      # notes per part when a read is split
+
 TEMPLATES = {
     "edit": ("""You edit code for a developer. You get part of a file with line numbers ("  12| code") and an
 instruction that applies to lines START-END. Return ONLY the complete new text for lines START-END:
@@ -625,7 +628,8 @@ Sections: "Needs action" (red clients: what is broken, since when, likely cause,
 "Tasks" (proposed from yesterday's mail/meetings, overdue). Concrete: function names, counts,
 error messages. Nothing that isn't in the data: "first step" = what to check, based on the lines shown
 (no guessed fixes like raising memory unless a line shows memory/timeouts). Use the "usual" numbers as
-given. For "Quiet" copy the GREEN list given at the end. Plain text bullets, max 300 words.""", 900),
+given. For "Quiet" copy the GREEN list given at the end. Then "Follow-ups": one line each for the not deployed /
+waiting on others / reports / repo checks lines if present. Plain text bullets, max 350 words.""", 3000),
 }
 
 
@@ -757,11 +761,11 @@ class Jobs:
             try:
                 q = f"Question: {question}\n\n" if question else ""
                 if len(parts) == 1:
-                    ans = self.llm.chat(READ_SYSTEM, q + parts[0], timeout=900, max_tokens=900, kind=kind)
+                    ans = self.llm.chat(READ_SYSTEM, q + parts[0], timeout=900, max_tokens=READ_MAX_TOKENS, kind=kind)
                 else:
                     notes = []
                     for p in parts:
-                        notes.append(self.llm.chat(MAP_SYSTEM, q + p, timeout=900, max_tokens=600, kind=kind))
+                        notes.append(self.llm.chat(MAP_SYSTEM, q + p, timeout=900, max_tokens=READ_MAP_MAX_TOKENS, kind=kind))
                         job["done_parts"] += 1
                     while len("\n\n".join(notes)) > budget and len(notes) > 1:     # reduce in groups
                         groups, cur = [], []
@@ -772,9 +776,9 @@ class Jobs:
                             cur.append(n[:budget])
                         groups.append(cur)
                         notes = [self.llm.chat(REDUCE_SYSTEM, q + "Notes:\n\n" + "\n\n---\n\n".join(g),
-                                               timeout=900, max_tokens=700, kind=kind) for g in groups]
+                                               timeout=900, max_tokens=READ_MAP_MAX_TOKENS, kind=kind) for g in groups]
                     ans = self.llm.chat(REDUCE_SYSTEM, q + "Notes:\n\n" + "\n\n---\n\n".join(notes),
-                                        timeout=900, max_tokens=900, kind=kind)
+                                        timeout=900, max_tokens=READ_MAX_TOKENS, kind=kind)
                 job["answer"], job["status"] = ans, "done"
                 self.cache[key] = ans
             except Exception as ex:

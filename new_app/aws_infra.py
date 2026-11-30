@@ -29,6 +29,8 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 HOUR_MS = 3_600_000
+SFN_MAX = 60                      # state machines checked per account (Retry / Catch / alert on failure)
+SFN_ALERT_RX = re.compile(r"sns:publish|:sns:|alert|notify|slack|error[_-]?handler|on[_-]?failure", re.I)
 DAY_MS = 86_400_000
 
 # --------------------------------------------------------------------------- runtimes
@@ -264,6 +266,46 @@ def _sm_name(arn):
     return m.group(1) if m else None
 
 
+def sfn_gaps(definition):
+    """Task states with no Retry / no Catch, and whether the machine has any alert step (SNS / notify Lambda)."""
+    out = {"tasks": 0, "no_retry": [], "no_catch": [], "alert": False, "catch_to_alert": False}
+    alert_states = set()
+
+    def walk(states, prefix=""):
+        for name, st in (states or {}).items():
+            t = st.get("Type")
+            blob = json.dumps({k: st.get(k) for k in ("Resource", "Parameters", "Comment")}, default=str)
+            if t == "Task":
+                out["tasks"] += 1
+                if SFN_ALERT_RX.search(blob) or SFN_ALERT_RX.search(name):
+                    out["alert"] = True
+                    alert_states.add(name)
+                    continue                     # the alert step itself needs no alert
+                if not st.get("Retry"):
+                    out["no_retry"].append(prefix + name)
+                if not st.get("Catch"):
+                    out["no_catch"].append(prefix + name)
+            for b in st.get("Branches") or []:
+                walk(b.get("States"), prefix + name + "/")
+            proc = st.get("ItemProcessor") or st.get("Iterator")
+            if proc:
+                walk(proc.get("States"), prefix + name + "/")
+
+    walk(definition.get("States"))
+
+    def catches(states):
+        for st in (states or {}).values():
+            for c in st.get("Catch") or []:
+                yield c.get("Next")
+            for b in st.get("Branches") or []:
+                yield from catches(b.get("States"))
+            proc = st.get("ItemProcessor") or st.get("Iterator")
+            if proc:
+                yield from catches(proc.get("States"))
+    out["catch_to_alert"] = any(n in alert_states for n in catches(definition.get("States")))
+    return out
+
+
 class InfraScanner(threading.Thread):
     def __init__(self, profile, region, cfg, store):
         super().__init__(daemon=True)
@@ -299,7 +341,8 @@ class InfraScanner(threading.Thread):
         c = lambda name: s.client(name, config=bc)
         now = int(time.time() * 1000)
         snap = {"at": now, "profile": self.profile, "region": self.region, "errors": {},
-                "functions": [], "layers": {}, "secrets": [], "schedules": [], "apis": [], "alarms": []}
+                "functions": [], "layers": {}, "secrets": [], "schedules": [], "apis": [], "alarms": [],
+                "state_machines": []}
         envs = {}
 
         # ---- Lambda functions
@@ -424,6 +467,20 @@ class InfraScanner(threading.Thread):
                 sc["sfn_starts"] = sorted(starts)
             except Exception as ex:
                 sc["sfn_error"] = _err(ex)
+
+        # ---- Step Functions: Task states without Retry / Catch, and whether a failure alerts anyone (definition is
+        # read, only this summary is kept)
+        try:
+            sfn = sfn or c("stepfunctions")
+            sms = [m for page in sfn.get_paginator("list_state_machines").paginate() for m in page.get("stateMachines", [])]
+            for m in sms[:SFN_MAX]:
+                try:
+                    dfn = json.loads(sfn.describe_state_machine(stateMachineArn=m["stateMachineArn"])["definition"])
+                    snap["state_machines"].append({"name": m["name"], "arn": m["stateMachineArn"], **sfn_gaps(dfn)})
+                except Exception as ex:
+                    snap["state_machines"].append({"name": m["name"], "arn": m["stateMachineArn"], "error": _err(ex)})
+        except Exception as ex:
+            snap["errors"]["stepfunctions"] = _err(ex)
 
         # ---- API Gateway (REST v1 + HTTP v2) with 24h metrics
         cw = c("cloudwatch")

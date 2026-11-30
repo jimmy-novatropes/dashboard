@@ -513,7 +513,8 @@ REGISTRY, EXPOSED = {}, set()
 WRITE_TOOLS = {"new_repo", "code_change", "local_draft_change", "local_run", "more_tools", "tasks_add", "tasks_update",
                "personal_add", "personal_update", "context_move", "context_purge", "context_run", "draft_message",
                "add_note", "mute_pattern", "unmute_pattern", "switch_model", "project_priority",
-               "rescan_infrastructure", "load_history", "triage_feedback", "triage_eval", "sweep_bug_class"}
+               "rescan_infrastructure", "load_history", "triage_feedback", "triage_eval", "sweep_bug_class", "scaffold_add",
+               "reports", "repo_checks"}
 
 
 def tool():
@@ -1602,6 +1603,47 @@ def draft_message(client: str, intent: str = "", channel: str = "email", to: str
         out.append(f"CONFLICT for the user: {a['item']} -> history: {a['answer']} [{a['file']}]")
     out += ["", d.get("body") or ""]
     return finish(out)
+
+
+@tool()
+@guard
+def waiting_on(client: str = "", refresh: bool = False) -> str:
+    """Who owes the user something: emails where he wrote last asking for a review / answer / access, vendor
+    tickets, and tasks in status waiting - with business days waited. After 3 business days the tower drafts a
+    nudge (Gmail draft, never sent)."""
+    r = api("/api/waiting", client=client, as_text=1, refresh=1 if refresh else "")
+    return r.get("error") or r.get("text") or "No data yet."
+
+
+@tool()
+@guard
+def reports(client: str = "", name: str = "", run: bool = False, candidates: bool = False) -> str:
+    """Scheduled read-only reports per client repo (registered in <repo>/tools/reports.json): latest status and what
+    changed since the previous run. name= shows that report's latest output; run=True runs it now; candidates=True
+    lists scripts that look like checks but aren't registered."""
+    if candidates:
+        r = api("/api/reports/candidates", client=client)
+        c = r.get("candidates") or {}
+        return r.get("error") or ("\n".join(f"{k}: {', '.join(v)}" for k, v in c.items()) or "No candidate scripts found.")
+    if name and run:
+        r = api("/api/reports/run", repo=client, name=name)
+        return r.get("error") or "Running on the tower - call reports(client, name) in a minute."
+    if name:
+        r = api("/api/reports/output", repo=client, name=name)
+        return r.get("error") or r["text"] + ("\n… cut" if r.get("cut") else "")
+    r = api("/api/reports", client=client, as_text=1)
+    return r.get("error") or r.get("text") or "No data yet."
+
+
+@tool()
+@guard
+def repo_checks(kind: str = "all", client: str = "", run: bool = False) -> str:
+    """Weekly repo checks: kind = secrets (masked secret sweep of existing files), hygiene (big .git, .gitignore,
+    tracked junk / data, duplicate copies), drift (sandbox vs prod copies, new differences only), stepfunctions
+    (Task states without Retry / Catch / failure alert), all. run=True re-runs secrets / hygiene / drift now.
+    kind='drift_accept', client=<pair name> accepts the current differences of that pair as the new baseline."""
+    r = api("/api/repocheck", kind=kind, client=client, run=1 if run else "")
+    return r.get("error") or r.get("text") or "No data yet."
 
 
 @tool()
@@ -3106,7 +3148,64 @@ def new_repo(name: str) -> str:
         return f"Timed out after {NEW_REPO_TIMEOUT_S}s - check GitHub and the folder before retrying."
     text = (r.stdout + b"\n" + r.stderr).decode("utf-8", errors="replace").strip()
     status = "OK" if r.returncode == 0 else f"FAILED (exit {r.returncode})"
-    return f"new_repo {name}: {status}\n{text[-3000:]}"
+    extra = ""
+    if r.returncode == 0 and os.path.isdir(os.path.join(NEW_REPO_ROOT, name)):
+        extra = "\n" + _scaffold(os.path.join(NEW_REPO_ROOT, name), name)
+    return f"new_repo {name}: {status}\n{text[-3000:]}{extra}"
+
+
+SCAFFOLD_DIR = os.path.join(os.path.dirname(HERE), "scaffold")   # scaffold v2 files (dashboard repo)
+
+
+def _scaffold(repo_dir, client):
+    """Copy scaffold v2 into a repo: only files that don't exist yet (never overwrites), .gitignore lines appended
+    when missing. Nothing is committed."""
+    if not os.path.isdir(SCAFFOLD_DIR):
+        return f"(scaffold folder not found: {SCAFFOLD_DIR})"
+    added, skipped = [], []
+    for base, dirs, files in os.walk(SCAFFOLD_DIR):
+        dirs[:] = [d for d in dirs if d != "__pycache__"]
+        for f in files:
+            src = os.path.join(base, f)
+            rel = os.path.relpath(src, SCAFFOLD_DIR)
+            if rel == "gitignore.add":
+                continue
+            dst = os.path.join(repo_dir, rel)
+            if os.path.exists(dst):
+                skipped.append(rel)
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            t = open(src, encoding="utf-8").read().replace("{client}", client)
+            with open(dst, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(t)
+            added.append(rel.replace("\\", "/"))
+    gi_add = os.path.join(SCAFFOLD_DIR, "gitignore.add")
+    if os.path.exists(gi_add):
+        gi = os.path.join(repo_dir, ".gitignore")
+        have = open(gi, encoding="utf-8", errors="ignore").read() if os.path.exists(gi) else ""
+        lines = [l for l in open(gi_add, encoding="utf-8").read().splitlines()
+                 if l.strip() and not l.startswith("#") and l.strip() not in have.splitlines()]
+        if lines:
+            with open(gi, "a", encoding="utf-8") as fh:
+                fh.write(("" if have.endswith("\n") or not have else "\n") + "# added by scaffold v2\n" + "\n".join(lines) + "\n")
+            added.append(".gitignore (+" + ", ".join(lines) + ")")
+    return ("Scaffold v2 added (not committed - review, then commit): " + (", ".join(added) or "nothing new")
+            + (f". Already there, left alone: {', '.join(skipped)}" if skipped else ""))
+
+
+@tool()
+@guard
+def scaffold_add(repo: str) -> str:
+    """Add scaffold v2 to an existing client repo: CLAUDE.md, tools/one_off_template.py (dry run / backup / apply /
+    verify), tools/report_template.py + tools/reports.json, tests/ starter, .gitignore lines. Never overwrites a
+    file; nothing is committed."""
+    try:
+        real = _resolve(repo)
+    except ValueError as ex:
+        return str(ex)
+    if not os.path.isdir(os.path.join(real, ".git")):
+        return f"{real} is not a repo folder."
+    return _scaffold(real, os.path.basename(real.rstrip("\\/")))
 
 
 # --------------------------------------------------------------------------- core tool set + the rest on demand

@@ -25,8 +25,12 @@ GIT_TIMEOUT_S = 30
 BRANCH_DAYS = 45                         # branches ahead of the deploy branch: only those with a commit this recent
 DEPLOY_BRANCH = {}                       # repo folder -> deploy branch when it isn't origin/HEAD, e.g. {"stellaromics": "prod"}
 SKIP_FOLDERS = {"dashboard", "claude outputs", "general_assets", "google_home_anylist", "hs_app_property_history"}
-IGNORE_PATH_PREFIXES = ("_context/", "graphify-out/", ".idea/")   # never count these as uncommitted work
+IGNORE_PATH_PREFIXES = ("_context/", "graphify-out/", ".idea/", "claude outputs/", ".serverless/", "node_modules/")
+IGNORE_PATH_RX = r"(^|/)(__pycache__/|\.pytest_cache/|~\$)|\.pyc$|(^|/)\.env$"   # never count these either
+CODE_EXT = (".py", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".json", ".yml", ".yaml", ".sql", ".sh", ".ps1",
+            ".toml", ".cfg", ".ini", ".txt", ".md")   # NEW (untracked) files count only with these; data files (xlsx, csv...) don't
 MAX_FILES_SHOWN = 8
+STALE_DAYS = 90                          # nothing pending changed for this long -> "stale": counted, not listed
 REPO_ALIASES = {"usc": "us_compliance", "praxis": "Keap Praxis"}   # client name -> repo folder (as aws_context)
 
 
@@ -50,7 +54,7 @@ class Undeployed(threading.Thread):
         self.lock = threading.Lock()
 
     # ---------------------------------------------------------------- git
-    def _git(self, repo, *a, timeout=GIT_TIMEOUT_S):
+    def _git(self, repo, *a, timeout=GIT_TIMEOUT_S, raw=False):
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
         r = subprocess.run(["git", "-c", "credential.interactive=never", "-C", repo, *a], capture_output=True,
                            text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
@@ -58,7 +62,7 @@ class Undeployed(threading.Thread):
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode:
             raise RuntimeError((r.stderr or r.stdout or f"git {a[0]} failed").strip().splitlines()[-1][:200])
-        return r.stdout.strip()
+        return r.stdout if raw else r.stdout.strip()
 
     def _try(self, repo, *a, default=""):
         try:
@@ -137,13 +141,25 @@ class Undeployed(threading.Thread):
                     elif short not in local:
                         row["unmerged"].append({"branch": short, "n": n, "last": int(ts or 0), "where": "pushed"})
             # uncommitted work
-            files = []
-            for l in self._try(repo, "status", "--porcelain", "--untracked-files=normal").splitlines():
-                f = l[3:].strip().strip('"')
-                f = f.split(" -> ")[-1]
-                if f.replace("\\", "/").startswith(IGNORE_PATH_PREFIXES):
+            files, new_files = [], []
+            try:
+                st = self._git(repo, "status", "--porcelain", "--untracked-files=all", raw=True)
+            except Exception:
+                st = ""
+            for l in st.splitlines():
+                if len(l) < 4:
                     continue
-                files.append(f)
+                f = l[3:].strip().strip('"').split(" -> ")[-1]
+                fl = f.replace("\\", "/").lower()
+                if fl.startswith(IGNORE_PATH_PREFIXES) or re.search(IGNORE_PATH_RX, fl):
+                    continue
+                if l[:2] == "??":
+                    if fl.endswith(CODE_EXT):
+                        new_files.append(f)
+                else:
+                    files.append(f)
+            row["changed"], row["new"] = len(files), len(new_files)
+            files = files + new_files
             row["dirty"], row["dirty_files"] = len(files), files[:MAX_FILES_SHOWN]
             mt = []
             for f in files[:200]:
@@ -152,9 +168,12 @@ class Undeployed(threading.Thread):
                 except OSError:
                     pass
             row["dirty_oldest"] = min(mt) if mt else None
+            row["newest"] = max([u["newest"] for u in row["unpushed"]] + [u["last"] for u in row["unmerged"]]
+                                + ([max(mt)] if mt else []) or [0])
         except Exception as ex:
             row["error"] = f"{type(ex).__name__}: {ex}"[:200]
         row["pending"] = bool(row["unpushed"] or row["unmerged"] or row["dirty"])
+        row["stale"] = row["pending"] and 0 < row.get("newest", 0) < time.time() - STALE_DAYS * 86400
         return row
 
     def scan(self):
@@ -196,7 +215,7 @@ class Undeployed(threading.Thread):
             bits.append(f"branch {u['branch']} {u['n']} commit(s) ahead of {r['deploy_ref'] or 'main'} "
                         f"({'pushed, not merged' if u['where'] == 'pushed' else 'local only'}, last {_age(u['last'])} ago)")
         if r["dirty"]:
-            bits.append(f"{r['dirty']} uncommitted file(s)"
+            bits.append(f"{r.get('changed', 0)} changed + {r.get('new', 0)} new code file(s) uncommitted"
                         + (f", oldest change {_age(r['dirty_oldest'])} ago" if r["dirty_oldest"] else "")
                         + ": " + ", ".join(r["dirty_files"][:MAX_FILES_SHOWN]))
         if r["error"]:
@@ -204,17 +223,20 @@ class Undeployed(threading.Thread):
         return f"{r['repo']} [on {r['branch'] or '?'}]: " + ("; ".join(bits) if bits else "all pushed and merged")
 
     def text(self, client=""):
-        rows = self.for_client(client) if client else [r for r in self.rows if r["pending"] or r["error"]]
+        rows = self.for_client(client) if client else [r for r in self.rows if (r["pending"] and not r.get("stale")) or r["error"]]
         if not self.at:
             return "Not-deployed tracker: first scan still running."
-        head = f"NOT DEPLOYED YET (repo scan {_age(self.at)} ago, deploy branch = origin/HEAD unless set):"
+        stale = [r["repo"] for r in self.rows if r.get("stale")]
+        head = (f"NOT DEPLOYED YET (repo scan {_age(self.at)} ago, deploy branch = origin/HEAD unless set"
+                + (f"; {len(stale)} stale repo(s) not listed, untouched {STALE_DAYS}d+: {', '.join(stale)}" if stale and not client else "")
+                + "):")
         if not rows:
             return head + (" no repo folder found for " + client if client else " nothing pending in any repo.")
         return "\n".join([head] + [f"- {self.line(r)}" for r in rows])
 
     def short(self):
         """One line for the morning brief."""
-        p = [r for r in self.rows if r["pending"]]
+        p = [r for r in self.rows if r["pending"] and not r.get("stale")]
         if not p:
             return ""
         return "Not deployed yet: " + "; ".join(
@@ -232,7 +254,7 @@ class Undeployed(threading.Thread):
             if q.get("client"):
                 rows = self.for_client(q["client"])
             elif not q.get("all"):
-                rows = [r for r in rows if r["pending"] or r["error"]]
-            return {"at": self.at, "busy": self.busy, "rows": rows, "error": self.last_error,
+                rows = [r for r in rows if (r["pending"] and not r.get("stale")) or r["error"]]
+            return {"stale": [r["repo"] for r in self.rows if r.get("stale")], "at": self.at, "busy": self.busy, "rows": rows, "error": self.last_error,
                     "text": self.text(q.get("client", "")) if q.get("as_text") else ""}
         return {"error": "unknown"}

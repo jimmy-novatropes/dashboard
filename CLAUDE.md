@@ -97,6 +97,20 @@
   Deploys tab "Verdicts pushed to you") and keeps ONE Gmail draft to the user per day, "Deploy verdicts <date>"
   (never sent). Settings `VERDICT_*` in aws_quality.py. Bad deploys still become a task (deploy alert).
 
+## Week 3: reports, waiting-on, repo checks, scaffold
+- `reports(client, name, run, candidates)` (more_tools): client repos opt in with `tools/reports.json` (only commands
+  listed there run; python/node, no shell). The tower runs them on schedule, keeps every output in `<repo>\_reports\`
+  (git-ignored) and shows only what changed (cloud summary). Use it for reconciliation / data-health checks instead of
+  re-running scripts by hand. `candidates=True` lists check-like scripts not registered yet.
+- `waiting_on(client)` (more_tools): emails where the user wrote last asking for something (client reviews, answers,
+  vendor tickets) + waiting tasks; after 3 business days a nudge Gmail draft (history-checked, never sent).
+- `repo_checks(kind, client)` (more_tools): secrets (masked sweep of existing files; TRACKED = rotate), hygiene,
+  drift (X vs X_prod folders + DRIFT_PAIRS; new differences only; `kind="drift_accept"` re-baselines a pair),
+  stepfunctions (Task states without Retry / Catch / failure alert). Never print a secret value.
+- New repos get scaffold v2 (`dashboard/scaffold`: CLAUDE.md, tools/one_off_template.py with dry run / backup / apply /
+  verify, tools/report_template.py, tests/); existing repos: `scaffold_add(repo)` (never overwrites, never commits).
+  One-off data changes always start from `tools/one_off_template.py`.
+
 ## Rules
 - Keep `old_app` and `new_app` in sync for shared fixes; they differ only in port (8765/8766), the local
   model default (off/on), `mcp_server.py` default URL and `install_autostart.ps1`.

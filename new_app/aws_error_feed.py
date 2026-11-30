@@ -85,6 +85,9 @@ import aws_personal  # noqa: E402  (personal tasks + background Ollama research,
 import aws_drafts  # noqa: E402  (history-checked client drafts: Gmail drafts + Drafts tab)
 import aws_context  # noqa: E402  (client mail + meeting archive in each repo's _context folder)
 import aws_repos  # noqa: E402  (not-deployed tracker: unpushed / unmerged / uncommitted work per client repo)
+import aws_waiting  # noqa: E402  (waiting-on tracker: client reviews / vendor tickets, nudge drafts)
+import aws_reports  # noqa: E402  (report runner: scheduled read-only checks per repo, history + delta)
+import aws_repocheck  # noqa: E402  (secret sweep, repo hygiene, sandbox/prod drift, Step Functions Retry/Catch)
 import aws_claude_plan  # noqa: E402  (Claude plan usage, all models: session logs on tower + laptop)
 import aws_research  # noqa: E402  (web research: Ollama web search + fetch, cloud model writes a cited report)
 DAY_MS = 86_400_000
@@ -1478,8 +1481,13 @@ def brief_context(store, workers, cfg):
                        + (f" | tower triage: {a.get('verdict')}: {str(a.get('summary') or a.get('cause') or '')[:200]}" if a else ""))
     green = [c["profile"] for c in cards if c.get("status") == "green"]
     out.append(f"\n## GREEN (quiet): {', '.join(green) or 'none'}")
-    if REPOS and REPOS.short():
-        out.append("\n## " + REPOS.short()[:900])
+    for mod in (REPOS, WAITING, REPORTS, REPOCHECK):
+        try:
+            line = mod.short() if mod else ""
+        except Exception:
+            line = ""
+        if line:
+            out.append("\n## " + line[:900])
     if TASKS:
         today = time.strftime("%Y-%m-%d")
         prop = TASKS.list("proposed")
@@ -2257,6 +2265,9 @@ HEALTH = None
 PLAN = None           # Claude plan usage (aws_claude_plan)
 CONTEXT = None        # client mail + meeting archive (aws_context)
 REPOS = None          # not-deployed tracker (aws_repos)
+WAITING = None        # waiting-on tracker (aws_waiting)
+REPORTS = None        # report runner (aws_reports)
+REPOCHECK = None      # repo checks (aws_repocheck)
 DRAFTS = None         # history-checked client drafts (aws_drafts)
 DRAIN = None
 PREFS = None
@@ -2738,6 +2749,12 @@ def make_handler(store, workers, cfg):
                 return self.json(BRIEF.latest())
             if u.path.startswith("/api/context/"):
                 return self.context_get(u.path, q)
+            if u.path.startswith("/api/waiting"):
+                return self.json(WAITING.api(u.path, q) if WAITING else {"error": "waiting tracker not loaded"})
+            if u.path.startswith("/api/reports"):
+                return self.json(REPORTS.api(u.path, q) if REPORTS else {"error": "report runner not loaded"})
+            if u.path.startswith("/api/repocheck"):
+                return self.json(REPOCHECK.api(u.path, q) if REPOCHECK else {"error": "repo checks not loaded"})
             if u.path.startswith("/api/repos/"):
                 if not REPOS:
                     return self.json({"error": "repo tracker not loaded"})
@@ -2775,6 +2792,12 @@ def make_handler(store, workers, cfg):
                 snap = HEALTH.snapshot(LLM, TRIAGE, DRAIN, cfg["keep_hours"], force=bool(q.get("force")))
                 if u.path.endswith("/text"):
                     txt = aws_health.text_report(snap)
+                    for nm, mod in (("REPO CHECKS", REPOCHECK), ("REPORTS", REPORTS), ("WAITING", WAITING)):
+                        try:
+                            line = mod.short() if mod else ""
+                            txt += f"\n{nm}: {line or 'nothing flagged'}" + (f" (last error: {mod.last_error})" if mod and mod.last_error else "")
+                        except Exception as ex:
+                            txt += f"\n{nm}: couldn't compute ({type(ex).__name__})"
                     if QUALITY:
                         try:
                             txt += "\n" + QUALITY.text()
@@ -3042,7 +3065,7 @@ tr.click:hover{background:var(--bg);cursor:pointer}
 <main>
  <div id="v-clients" class="view on">
   <p class="help">Status of every client at a glance: <b style="color:var(--err)">red</b> = something is broken (jobs not running, regressions, alarms, server errors, syncs that did nothing), <b style="color:var(--sus)">amber</b> = worth a look, <b style="color:var(--ok)">green</b> = all quiet. Click a client to open its errors; "report" opens a printable health report.</p>
-  <div id="clientBrief"></div><div id="clientRepos"></div><div id="clientCards" class="cards"></div><div id="clientSleep"></div></div>
+  <div id="clientBrief"></div><div id="clientRepos"></div><div id="clientWaiting"></div><div id="clientReports"></div><div id="clientCards" class="cards"></div><div id="clientSleep"></div></div>
  <div id="v-tasks" class="view">
   <p class="help">Your tasks and follow-ups, kept on the tower in <b>tasks.db</b> (separate from the 24h error cache; never cleaned up, never synced anywhere). Add them by hand, with "+ task" on a pattern, or ask Claude: <i>"look at my task list and my emails from the last 2 days and add the new tasks"</i>. From emails only the request, the reason and any links are stored. Click a row for details.</p>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
@@ -3702,11 +3725,31 @@ async function loadBrief(refresh){
   $('briefBox').ontoggle=()=>{BRIEF_OPEN=$('briefBox').open};
   if(b.busy)setTimeout(()=>loadBrief(false),8000);
 }
+async function loadWaiting(refresh){try{
+  const r=await getJ('/api/waiting'+(refresh?'?refresh=1':'')), em=r.items||[], ts=r.tasks||[];
+  if(!em.length&&!ts.length){$('clientWaiting').innerHTML='';return}
+  const open=$('clientWaiting').querySelector('details')?.open, late=em.filter(x=>x.business_days>=3).length;
+  $('clientWaiting').innerHTML=`<details class="ev ${late?'suspect':'info'}" style="padding:8px 12px;margin-bottom:10px"${open?' open':''}><summary><b>Waiting on others</b> — ${em.length} email(s)${late?` (${late} past 3 business days: nudge drafted)`:''}, ${ts.length} waiting task(s) <span class="small" style="color:var(--mute)">· <a id="waitRefresh">rescan</a></span></summary>
+   <table style="margin-top:6px"><tbody>${em.map(x=>`<tr><td class="small" style="white-space:nowrap">${x.business_days} bd</td><td><b>${esc(x.client||'-')}</b> <span class="chip">${esc(x.kind)}</span> ${esc(x.who||'')}: ${esc(x.what||x.subject)}<br><span class="small"><a href="${esc(x.gmail)}" target="_blank">${esc(x.subject)} ↗</a>${x.draft_id&&x.nudged_last===x.last?` · nudge draft #${x.draft_id}`:''} · <a data-wig="${esc(x.key)}">not waiting</a></span></td></tr>`).join('')}
+   ${ts.map(t=>`<tr><td class="small">${t.business_days} bd</td><td>task #${t.id} <b>${esc(t.client||'-')}</b>: ${esc(t.title)}</td></tr>`).join('')}</tbody></table></details>`;
+  $('waitRefresh').onclick=ev=>{ev.preventDefault();ev.stopPropagation();loadWaiting(true)};
+  $('clientWaiting').querySelectorAll('a[data-wig]').forEach(a=>a.onclick=async()=>{await getJ('/api/waiting/ignore?key='+encodeURIComponent(a.dataset.wig));loadWaiting()});
+}catch(e){}}
+async function loadReports(){try{
+  const r=await getJ('/api/reports'), rows=r.rows||[];
+  if(!rows.length){$('clientReports').innerHTML='';return}
+  const bad=rows.filter(x=>['changed','failed'].includes(x.status)), open=$('clientReports').querySelector('details')?.open;
+  $('clientReports').innerHTML=`<details class="ev ${rows.some(x=>x.status==='failed')?'error':bad.length?'suspect':'info'}" style="padding:8px 12px;margin-bottom:10px"${open?' open':''}><summary><b>Scheduled reports</b> — ${rows.length} registered, ${bad.length} changed / failed on the last run</summary>
+   <table style="margin-top:6px"><tbody>${rows.map(x=>`<tr><td style="white-space:nowrap"><b>${esc(x.repo)}</b> / ${esc(x.name)}<br><span class="small">${esc(x.schedule)}${x.at?' · '+ago(x.at):''}</span></td><td><span class="chip">${esc(x.status)}</span>${x.status==='changed'?` <span class="small">+${x.added} / -${x.removed}</span>`:''}${x.error||x.manifest_error?`<div class="small" style="color:var(--err)">${esc(x.error||x.manifest_error)}</div>`:''}${x.delta?`<div class="small" style="white-space:pre-wrap">${esc(x.delta)}</div>`:''} <a class="small" data-rout="${esc(x.repo)}|${esc(x.name)}">output</a><pre class="small" style="display:none;max-height:360px;overflow:auto"></pre></td></tr>`).join('')}</tbody></table></details>`;
+  $('clientReports').querySelectorAll('a[data-rout]').forEach(a=>a.onclick=async()=>{const [repo,name]=a.dataset.rout.split('|'), pre=a.nextElementSibling;
+    if(pre.style.display==='block'){pre.style.display='none';return}
+    const o=await getJ('/api/reports/output?'+new URLSearchParams({repo,name})); pre.textContent=o.error||o.text; pre.style.display='block'});
+}catch(e){}}
 async function loadUndeployed(refresh){try{
   const r=await getJ('/api/repos/undeployed'+(refresh?'?refresh=1':'')), rows=r.rows||[], age=t=>t?ago(t*1000):'?';
   if(!rows.length){$('clientRepos').innerHTML='';return}
   const open=$('clientRepos').querySelector('details')?.open;
-  $('clientRepos').innerHTML=`<details class="ev suspect" style="padding:8px 12px;margin-bottom:10px"${open?' open':''}><summary><b>Not deployed yet</b> — ${rows.length} repo(s) with work that isn't on the deploy branch <span class="small" style="color:var(--mute)">(scanned ${r.at?age(r.at):'—'}${r.busy?', rescanning…':''}) · <a id="undRefresh">rescan</a></span></summary>
+  $('clientRepos').innerHTML=`<details class="ev suspect" style="padding:8px 12px;margin-bottom:10px"${open?' open':''}><summary><b>Not deployed yet</b> — ${rows.length} repo(s) with work that isn't on the deploy branch <span class="small" style="color:var(--mute)">(scanned ${r.at?age(r.at):'—'}${r.busy?', rescanning…':''}${(r.stale||[]).length?`; ${r.stale.length} stale repo(s) hidden: ${esc(r.stale.join(', '))}`:''}) · <a id="undRefresh">rescan</a></span></summary>
    <table style="margin-top:6px"><tbody>${rows.map(x=>`<tr><td style="white-space:nowrap"><b>${esc(x.repo)}</b><br><span class="small">on ${esc(x.branch||'?')}</span></td><td class="small">${[
      ...x.unpushed.map(u=>`${u.n} commit(s) on <b>${esc(u.branch)}</b> not pushed (oldest ${age(u.oldest)})`),
      ...x.unmerged.map(u=>`<b>${esc(u.branch)}</b>: ${u.n} commit(s) ahead of ${esc(x.deploy_ref||'main')} — ${u.where==='pushed'?'pushed, not merged':'local only'} (last ${age(u.last)})`),
@@ -3716,7 +3759,7 @@ async function loadUndeployed(refresh){try{
   const a=$('undRefresh'); if(a)a.onclick=ev=>{ev.preventDefault();ev.stopPropagation();loadUndeployed(true)};
 }catch(e){}}
 async function loadClients(){
-  const all=await getJ('/api/ops/clients'); loadPrefs(); loadBrief(false); loadUndeployed();
+  const all=await getJ('/api/ops/clients'); loadPrefs(); loadBrief(false); loadUndeployed(); loadWaiting(); loadReports();
   const tc=await getJ('/api/tasks/counts').catch(()=>({})); $('n-tasks').textContent=Object.values(tc).reduce((s,x)=>s+x.open,0)||'';
   getJ('/api/personal/counts').then(pc=>$('n-personal').textContent=pc.open||'').catch(()=>{});
   getJ('/api/drafts?status=ready&limit=1').then(dc=>$('n-drafts').textContent=(dc.counts||{}).ready||'').catch(()=>{});
@@ -4083,6 +4126,13 @@ def main():
     REPOS = aws_repos.Undeployed(CONTEXT.root, print, HEALTH.event)
     REPOS.start()
     CONTEXT.repo_state = REPOS.text
+    global WAITING, REPORTS, REPOCHECK
+    WAITING = aws_waiting.Waiting(LLM, CONTEXT, DRAFTS, TASKS, HEALTH.event)
+    WAITING.start()
+    REPORTS = aws_reports.Reports(LLM, CONTEXT.root, CONTEXT.db, CONTEXT.lock, HEALTH.event)
+    REPORTS.start()
+    REPOCHECK = aws_repocheck.RepoCheck(CONTEXT.root, HERE, CONTEXT.db, CONTEXT.lock, store, HEALTH.event)
+    REPOCHECK.start()
     print(f"Drafts: on (Gmail drafts {'allowed' if DRAFTS.gmail_can_draft() else 'need GMAIL_SIGN_IN again'})")
     print(f"Client context archive: {'on' if CONTEXT.enabled else 'off'} -> {CONTEXT.root}")
     global PRCLOSE
