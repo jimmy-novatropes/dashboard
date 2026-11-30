@@ -1566,6 +1566,8 @@ def history_check(client: str, text: str, job_id: str = "") -> str:
         out.append(f"ANSWERED: {a['item']} -> {a['answer']} [{a['file']}{' ' + a['date'] if a.get('date') else ''}] \"{a['quote']}\"")
     for g in p.get("gaps", []):
         out.append(f"GAP: {g}")
+    for g in p.get("new", []):
+        out.append(f"NEW (our plan, not discussed before): {g}")
     out.append("Answers are quoted word for word from the archive (unverifiable claims were kept as gaps).")
     return finish(out)
 

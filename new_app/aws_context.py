@@ -39,6 +39,8 @@ BACKFILL_STEP_DAYS = 7
 RETENTION_DAYS = 0                       # delete archived items older than this (0 = keep forever)
 GMAIL_QUERY = "-in:spam -in:trash -category:promotions -category:social -category:forums"   # sent mail included
 MAX_THREADS_PER_RUN = 400
+GMAIL_PACE_S = 0.3                       # pause between thread reads (Gmail per-minute quota)
+GMAIL_QUOTA_WAIT_S = 65                  # quota / rate-limit refusal: wait this long, then retry (up to 3 times)
 SKIP_SENDERS = aws_intake.SKIP_SENDERS
 INTERNAL_DOMAINS = ["openflowdigital.com"]   # your own domains: never used to match a client
 MODEL_KIND = "context"                   # background kind (cloud, back to local after a failure / near the daily cap)
@@ -53,6 +55,13 @@ ATTACH_EXT = (".pdf", ".docx", ".xlsx", ".csv", ".txt")
 ATTACH_MAX_MB = 15
 STATUS_AT = "07:30"                      # daily STATUS.md rebuild (tower local time), for clients with archived items
 STATUS_WORDS = 400
+REPO_ALIASES = {"usc": "us_compliance", "praxis": "Keap Praxis"}   # client name -> repo folder, when they differ
+REPO_CLIENTS = True                      # also treat client repo folders without an AWS profile as clients (Praxis, BankVOD...)
+SKIP_REPO_FOLDERS = {"dashboard", "claude outputs", "general_assets", "google_home_anylist", "hs_app_property_history",
+                     "new-repo.ps1", "folder list.py"}
+AUTO_RULE_MIN = 3                        # a domain filed to one client by the model this often (and never elsewhere) -> rule
+GENERIC_DOMAINS = {"gmail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "live.com", "aol.com",
+                   "hubspot.com", "stripe.com", "google.com", "fireflies.ai", "thryv.com", "keap.com", "slack.com"}
 ASK_MAX_FILES = 12                       # files (besides SUMMARY.md) the tower's model reads per question
 ASK_FILE_CHARS = 15_000
 REDACT = [                               # stored text: obvious secrets replaced by [redacted]
@@ -134,7 +143,21 @@ class Archive(threading.Thread):
             cl = set(self.clients_fn() or [])
         except Exception:
             cl = set()
-        return sorted(cl | set(self.config_clients))
+        cl |= set(self.config_clients)
+        if REPO_CLIENTS:
+            norm = lambda x: re.sub(r"[^a-z0-9]", "", re.sub(r"_\d+$", "", x.lower()))
+            known = {norm(c) for c in cl} | {norm(v) for v in REPO_ALIASES.values()}
+            try:
+                for d in os.listdir(self.root):
+                    if d.startswith((".", "_")) or d.lower() in SKIP_REPO_FOLDERS or not os.path.isdir(os.path.join(self.root, d)):
+                        continue
+                    n = norm(d)
+                    if n and not any(n == k or n.startswith(k) or k.startswith(n) for k in known):
+                        cl.add(d)
+                        known.add(n)
+            except OSError:
+                pass
+        return sorted(cl)
 
     def _seed_rules(self):
         for client, c in self.config_clients.items():
@@ -146,7 +169,7 @@ class Archive(threading.Thread):
             d = os.path.join(self.root, UNSORTED_DIR)
         else:
             c = self.config_clients.get(client) or {}
-            repo = c.get("repo")
+            repo = c.get("repo") or REPO_ALIASES.get(client)
             if repo and not os.path.isabs(repo):
                 repo = os.path.join(self.root, repo)
             if not repo:
@@ -289,19 +312,31 @@ class Archive(threading.Thread):
 
     def archive_mail(self, sess, start, end):
         done, items = 0, []
-        for tid in self._gmail_threads(sess, start, end):
+        retry = json.loads(self.meta("retry_threads", "[]") or "[]")[:100]   # threads refused before (quota): again
+        for tid in list(dict.fromkeys(retry + self._gmail_threads(sess, start, end))):
             key = f"gmail-thread:{tid}"
             r = None
-            for attempt in range(3):               # rate limits: wait and retry; any other refusal: skip this thread
+            for attempt in range(4):               # quota / rate limits: wait a minute and retry; else skip (retried next run)
+                time.sleep(GMAIL_PACE_S)
                 r = sess.get(f"{aws_intake.GMAIL_API}/threads/{tid}", params={"format": "full"}, timeout=60)
-                if r.status_code in (429, 403) and "rate" in (r.text or "").lower() and attempt < 2:
-                    time.sleep(5 * (attempt + 1))
+                low = (r.text or "").lower() if r.status_code != 200 else ""
+                if r.status_code in (429, 403) and ("rate" in low or "quota" in low) and attempt < 3:
+                    self.progress = (self.progress.split(" (")[0]) + " (Gmail quota: waiting a minute)"
+                    time.sleep(GMAIL_QUOTA_WAIT_S)
                     continue
                 break
             if r.status_code != 200:
                 self.skipped.append(f"{tid}: HTTP {r.status_code} {(r.text or '')[:120]}")
                 self.skipped = self.skipped[-50:]
+                retry = set(json.loads(self.meta("retry_threads", "[]")))
+                retry.add(tid)
+                self.set_meta("retry_threads", json.dumps(sorted(retry)[-500:]))
                 continue
+            if self.meta("retry_threads"):
+                retry = set(json.loads(self.meta("retry_threads", "[]")))
+                if tid in retry:
+                    retry.discard(tid)
+                    self.set_meta("retry_threads", json.dumps(sorted(retry)))
             msgs = r.json().get("messages") or []
             if not msgs:
                 continue
@@ -460,6 +495,54 @@ class Archive(threading.Thread):
         except Exception as ex:
             self.set_meta(f"summary_stale:{client}", f"{type(ex).__name__}: {ex}"[:200])
 
+    # ---------------------------------------------------------------- learning rules + re-filing unsorted
+    def learn_rules(self):
+        """Domains the model filed to one client AUTO_RULE_MIN+ times (and never to another) become rules."""
+        counts = {}
+        for client, people in self._q("SELECT client, people FROM items WHERE how LIKE 'model%' AND client != ''"):
+            for dom in {a.split("@")[-1] for a in self.external((people or "").split(", "))}:
+                if dom not in GENERIC_DOMAINS:
+                    counts.setdefault(dom, {}).setdefault(client, 0)
+                    counts[dom][client] += 1
+        have = dict(self._q("SELECT pattern, client FROM rules"))
+        added = []
+        for dom, per in counts.items():
+            if len(per) == 1 and dom not in have:
+                client, n = next(iter(per.items()))
+                if n >= AUTO_RULE_MIN:
+                    self._q("INSERT OR IGNORE INTO rules VALUES(?,?,?,?)", (dom, client, "auto", _now_ms()))
+                    added.append(f"{dom}->{client}")
+        return added
+
+    def refile_unsorted(self, limit=800):
+        """Try the unsorted items again (rules first, then the model) - after new clients or rules appear."""
+        rows = self._q("SELECT id, kind, path, first, last, subject, people, n, how FROM items WHERE client='' "
+                       "ORDER BY last DESC LIMIT ?", (limit,))
+        items = []
+        for key, kind, path, first, last, subj, people, n, how in rows:
+            try:
+                text = open(path, encoding="utf-8").read().split("---\n", 2)[-1]
+            except OSError:
+                continue
+            ppl = (people or "").split(", ")
+            items.append({"key": key, "kind": kind, "path": path, "first": first, "last": last, "subject": subj or "",
+                          "people": ppl, "n": n, "ext": self.external(ppl), "text": text.lstrip("\n"),
+                          "head": f"{kind.upper()} subject: {subj} | people: {', '.join(self.external(ppl))[:300]}",
+                          "peek": text[:300]})
+        cls = self.classify(items)
+        moved = {}
+        for it in items:
+            client, how = cls.get(it["key"], ("", ""))
+            if client:
+                self._write(it["key"], it["kind"], client, how, it["first"], it["last"], it["subject"], it["people"],
+                            it["n"], it["text"], it["first"])
+                moved[client] = moved.get(client, 0) + 1
+            else:
+                self._q("UPDATE items SET how=? WHERE id=?", (how, it["key"]))
+        for c in moved:
+            self.rebuild_summary(c)
+        return moved
+
     # ---------------------------------------------------------------- client STATUS.md (one living status per client)
     def _git_state(self, client):
         d = self.client_dir(client)
@@ -614,6 +697,13 @@ class Archive(threading.Thread):
                     self.run_now()
                 if time.strftime("%H") == "03":
                     self.prune()
+                if self.meta("backfill_done") is not None:
+                    learned = self.learn_rules()
+                    if learned or self.meta("refile_v1") is None:
+                        self.progress = "re-filing unsorted mail"
+                        moved = self.refile_unsorted()
+                        self.set_meta("refile_v1", json.dumps({"at": _now_ms(), "moved": moved, "learned": learned}))
+                        self.progress = ""
                 if self.meta("backfill_done") is not None and time.strftime("%H:%M") >= STATUS_AT \
                         and self.meta("status_day") != time.strftime("%Y-%m-%d"):
                     self.rebuild_statuses()

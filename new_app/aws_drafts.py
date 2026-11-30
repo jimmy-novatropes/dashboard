@@ -188,7 +188,7 @@ class Drafts:
             'JSON {"results":[{"n":1,"status":"answered|conflict|gap","answer":"","file":"","date":"","quote":""}]}',
             f"ITEMS:\n{listing}\n\nFILES:\n{block}", as_json=True, max_tokens=4000, kind=MODEL_KIND))
         texts = {n: _norm(s) for n, s in ev}
-        out = {"answered": [], "conflicts": [], "gaps": [], "unverified": [], "items": len(items),
+        out = {"answered": [], "conflicts": [], "gaps": [], "new": [], "unverified": [], "items": len(items),
                "files": [n for n, _ in ev], "as_of": as_of}
         seen = set()
         for r in res.get("results") or []:
@@ -204,14 +204,17 @@ class Drafts:
             ok = bool(q) and len(q) >= 12 and (q in texts.get(src, "") or any(q in t for t in texts.values()))
             rec = {"item": it["text"], "kind": it.get("kind"), "answer": str(r.get("answer") or "")[:400],
                    "file": src, "date": str(r.get("date") or ""), "quote": str(r.get("quote") or "")[:240]}
+            plan = it.get("kind") == "plan"                     # our own plans/next steps: "new", not a question
             if st in ("answered", "conflict") and ok:
                 out["answered" if st == "answered" else "conflicts"].append(rec)
             elif st in ("answered", "conflict"):
                 out["unverified"].append(rec)                   # claimed, but the quote isn't in the archive
-                out["gaps"].append(it["text"])
+                out["new" if plan else "gaps"].append(it["text"])
             else:
-                out["gaps"].append(it["text"])
-        out["gaps"] += [i["text"] for k, i in enumerate(items, 1) if k not in seen]
+                out["new" if plan else "gaps"].append(it["text"])
+        for k, i in enumerate(items, 1):
+            if k not in seen:
+                out["new" if i.get("kind") == "plan" else "gaps"].append(i["text"])
         return out
 
     def start_check(self, client, text):
@@ -472,6 +475,14 @@ def _install_voice(cls):
         learn the edit and mark the draft sent."""
         tid = key.split(":", 1)[1]
         drafts = self._q("SELECT id, created FROM drafts WHERE thread_id=? AND status='ready'", (tid,)).fetchall()
+        if not drafts:                                     # a new message (meeting notes...): match by subject
+            with self.archive.lock:
+                subj = (self.archive.db.execute("SELECT subject FROM items WHERE id=?", (key,)).fetchone() or [""])[0]
+            if subj:
+                drafts = self._q("SELECT id, created FROM drafts WHERE (thread_id='' OR thread_id IS NULL) AND "
+                                 "status='ready' AND lower(subject)=lower(?)", (subj,)).fetchall()
+                for did, _ in drafts:
+                    self._set(did, thread_id=tid)
         if not drafts:
             return
         with self.archive.lock:
@@ -508,7 +519,7 @@ def _install_voice(cls):
             "Sections: Overall voice; Greetings and sign-offs; Length and structure (when he uses lists/steps); "
             "By audience (client ops staff, client developers, vendors/support, his own team); How he handles "
             "delays, bad news, scope pushback and asking for things; Words and phrases he uses; Things he never does; "
-            "Edits he makes to drafts. Concrete rules with short examples. Max 700 words. No names of clients.",
+            "Edits he makes to drafts. Concrete rules with short examples. Max 700 words. No names of people or clients.",
             "HIS SENT MESSAGES:\n" + "".join(corpus) + (f"\n\nHIS EDITS TO DRAFTS:\n{ed}" if ed else ""),
             max_tokens=4000, kind=MODEL_KIND)
         text = str(text).strip()
