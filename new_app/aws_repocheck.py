@@ -52,6 +52,14 @@ SFN_SNIPPET = ('"Retry": [{"ErrorEquals": ["States.ALL"], "IntervalSeconds": 5, 
                'NotifyFailure Task (arn:aws:states:::sns:publish) followed by a Fail state')
 
 
+LOW_RULES = ("AWS account id in an ARN", "AWS account id")   # worth cleaning up, not a credential to rotate
+
+
+def _is_key(h):
+    """A real credential in a tracked file (not an account id, not just a file name)."""
+    return h["tracked"] and h["line"] and h["rule"] not in LOW_RULES
+
+
 def _now_ms():
     return int(time.time() * 1000)
 
@@ -179,10 +187,10 @@ class RepoCheck(threading.Thread):
             hyg["_duplicates"] = self.duplicates()
             self._save("secrets", secrets)
             self._save("hygiene", hyg)
-            n = sum(1 for v in secrets.values() for h in v if h["tracked"] and h["line"])
+            n = sum(1 for v in secrets.values() for h in v if _is_key(h))
             if n:
-                self.event("warning", "repocheck", "secrets", f"{n} secret-looking value(s) in tracked files "
-                           f"({len([k for k, v in secrets.items() if any(h['tracked'] and h['line'] for h in v)])} repos)")
+                self.event("warning", "repocheck", "secrets", f"{n} key / token value(s) in tracked files "
+                           f"({len([k for k, v in secrets.items() if any(_is_key(h) for h in v)])} repos) - rotate them")
         finally:
             self.busy.discard("sweep")
 
@@ -383,8 +391,9 @@ class RepoCheck(threading.Thread):
                        "values masked; TRACKED = already in git history -> rotate it, then remove from the file):")
             for repo, hits in s.items():
                 tr = [h for h in hits if h["tracked"]]
-                out.append(f"- {repo}: {len(hits)} finding(s), {len(tr)} in tracked files")
-                for h in sorted(hits, key=lambda h: (not h["tracked"], h["file"]))[:8]:
+                out.append(f"- {repo}: {len(hits)} finding(s), {len(tr)} in tracked files, "
+                           f"{sum(1 for h in hits if _is_key(h))} key(s) / token(s) to rotate")
+                for h in sorted(hits, key=lambda h: (not _is_key(h), not h["tracked"], h["file"]))[:8]:
                     out.append(f"    {'TRACKED ' if h['tracked'] else ''}{h['file']}{':' + str(h['line']) if h['line'] else ''} "
                                f"{h['rule']} {h['value']}")
             if at and not s:
@@ -438,10 +447,10 @@ class RepoCheck(threading.Thread):
     def short(self):
         bits = []
         _, s = self._load("secrets")
-        tr = {k: sum(1 for h in v if h["tracked"] and h["line"]) for k, v in (s or {}).items()}
+        tr = {k: sum(1 for h in v if _is_key(h)) for k, v in (s or {}).items()}
         tr = {k: v for k, v in tr.items() if v}
         if tr:
-            bits.append("secrets in tracked files: " + ", ".join(f"{k} {v}" for k, v in tr.items()))
+            bits.append("keys / tokens committed to git (rotate): " + ", ".join(f"{k} {v}" for k, v in tr.items()))
         _, dr = self._load("drift")
         nd = [f"{r['pair']} {r['new_count']}" for r in dr or [] if r.get("new_count")]
         if nd:
