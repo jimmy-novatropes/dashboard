@@ -31,6 +31,12 @@ EVAL_MAX_CASES = 80               # labeled patterns per eval run
 AUTO_LABELS = True                # outcomes become test labels too: quiet AUTO_QUIET_DAYS after a deploy of its
                                   # function -> actionable; quiet that long with no deploy -> not actionable
 AUTO_QUIET_DAYS = 3
+AUTO_STEADY_DAYS = 3              # "gone after deploy" counts only if the pattern was seen on >= this many of the
+AUTO_STEADY_WINDOW_DAYS = 7       # ...days before the deploy,
+AUTO_STOP_WITHIN_H = 6            # ...stopped within this many hours of that deploy,
+AUTO_TRANSIENT_RX = re.compile(   # ...and isn't a transient class (those stop on their own): else no auto-label
+    r"ConnectionError|ConnectionReset|Connection reset|Connection aborted|Timeout|timed out|\b429\b|\b50[234]\b|"
+    r"retry|rate.?limit|Too Many Requests|Bad Gateway|Service Unavailable", re.I)
 EVAL_TARGET_RX = re.compile(r"^(cloud|local)(:[\w.:/-]{1,80})?$")   # "cloud", "local", "cloud:<model>", "local:<model>"
 EVAL_WEEKDAY, EVAL_HOUR = 6, 3    # weekly eval: Sunday 03:xx tower time (weekday 0 = Monday)
 REVIEW_VERIFIERS = 3              # verifier votes per review finding
@@ -261,6 +267,11 @@ class Quality(threading.Thread):
             if h1 is not None:
                 last[k] = max(last.get(k, h1), h1)
         deploys = self._q("SELECT profile, log_group, deployed_at FROM deploys WHERE deployed_at >= ?", (since - 7 * DAY_MS,))
+        days_on = {}                          # (etype, sig, profile) -> set of epoch days with the pattern
+        for p, e, s_, d_ in self._q("SELECT profile, etype, sig, hour / 24 FROM pattern_hours WHERE n > 0 AND hour >= ? "
+                                    "GROUP BY profile, etype, sig, hour / 24",
+                                    ((since - (AUTO_STEADY_WINDOW_DAYS + 7) * DAY_MS) // 3_600_000,)):
+            days_on.setdefault((e, s_, p), set()).add(d_)
         rows = []
         for e, s, p, at, model, data in tri:
             k = (e, s, p)
@@ -282,15 +293,25 @@ class Quality(threading.Thread):
             elif recent.get(k, 0) == 0 and k in recent:
                 grps = groups.get(k, set())
                 # stopped after a deploy of its function: a hint, not proof (partner issues stop on their own too)
-                out = "gone after deploy" if any(dp == p and lg in grps and dat >= at - DAY_MS
-                                                 for dp, lg, dat in deploys) else "stopped"
+                mine = [dat for dp, lg, dat in deploys if dp == p and lg in grps and dat >= at - DAY_MS]
+                out = "gone after deploy" if mine else "stopped"
             elif final == "actionable" and k in first and hour_now - first[k] > IGNORED_AFTER_DAYS * 24:
                 out = "ignored"
             else:
                 out = "open"
+            strict = None                     # does "gone after deploy" really mean the deploy fixed it?
+            if out == "gone after deploy" and k in last:
+                last_ms = last[k] * 3_600_000
+                strict = (not AUTO_TRANSIENT_RX.search(f"{e} {s}")) and any(
+                    abs(last_ms - dat) <= AUTO_STOP_WITHIN_H * 3_600_000 and
+                    sum(1 for dd in days_on.get(k, ()) if dat // DAY_MS - AUTO_STEADY_WINDOW_DAYS <= dd < dat // DAY_MS)
+                    >= AUTO_STEADY_DAYS for dat in mine)
+            src = ("you" if out.startswith("labeled ") else "action" if out in ("task", "fixed", "muted") else
+                   "auto" if out in ("gone after deploy", "stopped") else None)
             rows.append({"etype": e, "sig": s, "profile": p, "verdict": final, "first_verdict": verdict,
                          "verified": d.get("verified"), "category": d.get("category"), "model": model,
-                         "outcome": out, "at": at,
+                         "outcome": out, "at": at, "deploy_fixed": strict, "label_source": src,
+                         "decided_by": d.get("decided_by"), "rule": d.get("rule"),
                          "quiet_h": hour_now - last[k] if k in last else None})
         return rows
 
@@ -305,7 +326,9 @@ class Quality(threading.Thread):
         if o == "muted":
             return "not"
         if AUTO_LABELS and o in ("gone after deploy", "stopped") and (r.get("quiet_h") or 0) >= AUTO_QUIET_DAYS * 24:
-            return "actionable" if o == "gone after deploy" else "not"
+            if o == "stopped":
+                return "not"
+            return "actionable" if r.get("deploy_fixed") else None     # loose match near a deploy: no label
         return None
 
     def score(self, rows):
@@ -347,7 +370,7 @@ class Quality(threading.Thread):
             lab = self.label_of(r)
             k = (r["etype"], r["sig"], r["profile"])
             if lab and k in inputs:
-                cases.append({"key": k, "label": lab, "input": inputs[k][0]})
+                cases.append({"key": k, "label": lab, "input": inputs[k][0], "source": r.get("label_source") or "?"})
         cases.sort(key=lambda c: (c["label"] != "actionable", c["key"]))   # both classes when capped; same set every run
         act = [c for c in cases if c["label"] == "actionable"]
         nott = [c for c in cases if c["label"] == "not"]
@@ -380,6 +403,7 @@ class Quality(threading.Thread):
                 try:
                     j = aws_local.judge(llm, c["input"], c["input"], verify=verify, ask=ask)
                     models[j.pop("_model", "?")] += 1
+                    c["decided_by"] = j.get("decided_by") or "model"
                     return c, j["verdict"]
                 except Exception as ex:
                     return c, "error:" + type(ex).__name__
@@ -401,6 +425,17 @@ class Quality(threading.Thread):
                     "secs": round(time.time() - t0, 1),
                     "labels": {"actionable": sum(1 for c, _ in res if c["label"] == "actionable"),
                                "not": sum(1 for c, _ in res if c["label"] == "not")}}
+            def acc(sub):
+                if not sub:
+                    return None
+                ok = sum(1 for c, v in sub if (c["label"] == "actionable") == (v == "actionable"))
+                return {"n": len(sub), "accuracy_pct": round(100 * ok / len(sub), 1),
+                        "misses": sum(1 for c, v in sub if c["label"] == "actionable" and v != "actionable"),
+                        "false_alarms": sum(1 for c, v in sub if c["label"] == "not" and v == "actionable")}
+            data["by_source"] = {sname: acc([x for x in res if x[0].get("source") == sname])
+                                 for sname in sorted({c.get("source") or "?" for c, _ in res})}
+            data["by_decider"] = {dn: acc([x for x in res if x[0].get("decided_by") == dn])
+                                  for dn in sorted({c.get("decided_by") or "error" for c, _ in res})}
             model = ", ".join(f"{m} x{n}" for m, n in models.most_common())
             self._w("INSERT OR REPLACE INTO triage_evals VALUES (?,?,?,?,?)", (_now(), target, model, len(res), json.dumps(data)))
             self.event("info", "quality", "eval", f"{target} ({model}): accuracy {data['accuracy_pct']}% on {len(res)} "
@@ -419,6 +454,9 @@ class Quality(threading.Thread):
             out.append(f"EVAL {_day(at)} {target} [{model}]: accuracy {d['accuracy_pct']}% of {cases}, precision "
                        f"{d['precision_pct']}%, recall {d['recall_pct']}% (false alarms {d['fp']}, misses {d['fn']}, "
                        f"unclear {d['unclear']}, errors {d['errors']}, verifier {'on' if d.get('verify', True) else 'off'})")
+            for key, nm in (("by_source", "per label source"), ("by_decider", "per decider")):
+                if d.get(key):
+                    out.append(f"  {nm}: " + "; ".join(f"{k} {v['accuracy_pct']}% of {v['n']}" for k, v in d[key].items() if v))
             if d.get("misses"):
                 out.append("  missed: " + "; ".join(d["misses"][:4]))
             if d.get("false_alarms"):
@@ -773,6 +811,9 @@ class Quality(threading.Thread):
         if s["verify"]:
             out.append(f"  verifier: {', '.join(f'{k} {n}' for k, n in s['verify'].items())}; disputed and later "
                        f"confirmed noise {s['verify_disputed_right']}, disputed but needed work {s['verify_disputed_wrong']}")
+        hl = self._q("SELECT source, COUNT(*) FROM triage_labels GROUP BY source")
+        out.append("  labels: " + (", ".join(f"{src or '?'} {n}" for src, n in hl) or "no human labels yet")
+                   + "; auto-labels: 'gone after deploy' only when steady before + stopped near the deploy + not transient")
         out.append(self.eval_text(1))
         since = _now() - 7 * DAY_MS
         rv = self._q("SELECT COUNT(*), SUM(found), SUM(kept), SUM(risk='high') FROM reviews WHERE at >= ?", (since,))[0]
@@ -811,6 +852,10 @@ class Quality(threading.Thread):
             rows = self._q("SELECT at, target, model, cases, data FROM triage_evals ORDER BY at DESC LIMIT ?",
                            (int(q.get("n") or 10),))
             return {"rows": [{"at": at, "target": t, "model": m, "cases": n, **json.loads(d)} for at, t, m, n, d in rows]}
+        if path == "/api/quality/ignored":       # actionable, still happening 7d+, nothing done -> act on it
+            rows = [r for r in self.outcomes() if r["outcome"] == "ignored"]
+            return {"rows": rows[:int(q.get("limit") or 30)], "text": "\n".join(
+                f"- {r['profile']}: {r['etype']} | {r['sig'][:90]}" for r in rows[:int(q.get("limit") or 30)])}
         if path == "/api/quality/sweep":
             if not (q.get("profile") and q.get("etype")):
                 return {"error": "Need profile, etype and sig (from list_error_patterns)."}

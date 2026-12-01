@@ -13,6 +13,9 @@
   or grep for the function instead of reading it all.
 
 ## Ask the tower first (fewest Claude tokens)
+- "Dashboard status" / "is it working?" -> `dashboard_status()` (~15 lines). `system_health` (more_tools) only for detail.
+- Call `more_tools()` (the list) once per chat; `tasks_list` again within 30 min returns "unchanged" (fresh=True to reprint);
+  `repo_checks` gives a summary unless `detail="full"`. One task per chat; start new chats from the project docs + `client_status`.
 - "How are things?" -> `morning_brief()`. Any question about a client / function / error -> `ask_tower(question)`:
   the tower reads all the data with its own model and returns a short answer with evidence ids.
 - Use the raw tools (investigate, get_log_lines, get_line_context, fix_brief) only to verify or before editing.
@@ -43,8 +46,12 @@
 - When you learn what a pattern really was: `triage_feedback(profile, error_type, signature, label)`; muting and
   dashboard tasks from an error (error_ref) count too. `quality_report()` (more_tools) = how often triage was right;
   `triage_eval(target)` re-scores the triage on the labeled set (weekly by itself; run it before switching models).
-  Targets: `cloud`, `local`, `cloud:<model>`, `local:<model>`. Outcomes are auto-labels too (quiet 3 days after a deploy
-  -> actionable, quiet with no deploy -> not; `AUTO_LABELS` in aws_quality.py). Per-step cloud models:
+  Targets: `cloud`, `local`, `cloud:<model>`, `local:<model>`. Outcomes are auto-labels too (quiet 3 days with no deploy
+  -> not; "gone after deploy" -> actionable ONLY if steady before (3 of 7 days), stopped within 6 h of the deploy and not
+  a transient class; `AUTO_*` in aws_quality.py). Eval reports accuracy per label source (you / action / auto) and per
+  decider (rule / model). Pre-rules in aws_local.py (`RULE_*`): AccessDenied / ExpiredToken / invalid_grant / 401/403 ->
+  actionable; HubSpot validation 400 -> actionable; ConnectionError / 429 / 5xx -> external unless >6 h of 24 or >3x usual.
+  The model must cite [S#]/[C#] line ids for its cause, else "unclear" ("cause not shown in logs"). Per-step cloud models:
   `cloud_llm.kind_models` in config.json (e.g. `{"triage_verify": "glm-5.3:cloud"}`).
 - Model bake-off: the user runs `new_app/upgrade_tower.py` on the tower (pulls candidates, evals them, applies winners;
   settings at the top, results in `upgrade_results.json`).

@@ -78,6 +78,9 @@ def _now_ms():
     return int(time.time() * 1000)
 
 
+_STARTED_MS = int(time.time() * 1000)    # process start = last deploy (deploy_tower restarts): cut-off warning counts from here
+
+
 def _pct(a, b):
     return round(100.0 * a / b, 1) if b else 0.0
 
@@ -628,6 +631,8 @@ class Health:
             "llm": {"1h": self.agg([r for r in calls if r["at"] >= now - 3_600_000]), "24h": self.agg(last24),
                     "7d": self.agg(calls)},
             "by_kind": sorted(({"kind": k, **self.agg(v)} for k, v in by_kind.items()), key=lambda x: -x["calls"]),
+            "by_kind_since_start": sorted(({"kind": k, **self.agg([r for r in v if r["at"] >= _STARTED_MS])}
+                                           for k, v in by_kind.items()), key=lambda x: -x["calls"]),
             "by_model": by_model, "gpu_vram_gb": float(self.cfg.get("gpu_vram_gb") or 12),
             "triage": {"24h": self.triage_quality(cnt.get(days[-1], {})), "7d": self.triage_quality(merged(days)),
                        "backlog": getattr(triage, "backlog", None), "done_session": getattr(triage, "done", 0),
@@ -724,9 +729,9 @@ def recommendations(s):
             f"{m['model']}: {m.get('gen_tps')} tok/s, p95 {m.get('p95_s')}s, unclear {m['unclear_pct']}%"
             + (f" of {m['triaged']}" if m["triaged"] else "") for m in bm),
             "Keep the one with fewer 'unclear' answers if its p95 time is acceptable.")
-    for k in s["by_kind"]:
-        if k["calls"] >= 5 and k.get("cut_off_pct", 0) > CUTOFF_PCT:
-            add("warn", "Answers", f"{k['cut_off_pct']}% of '{k['kind']}' answers hit the max length and were cut off.",
+    for k in s.get("by_kind_since_start") or s["by_kind"]:      # only since the last restart / deploy
+        if k.get("calls", 0) >= 5 and k.get("cut_off_pct", 0) > CUTOFF_PCT:
+            add("warn", "Answers", f"{k['cut_off_pct']}% of '{k['kind']}' answers since the last deploy hit the max length and were cut off.",
                 f"Raise max_tokens for '{k['kind']}' in aws_local.py.")
     for label in ("24h", "7d"):
         q = s["triage"][label]
@@ -883,4 +888,29 @@ def text_report(s):
         lines.append("RECENT SYSTEM ERRORS:")
         lines += [f"  {time.strftime('%m-%d %H:%M', time.localtime(e['last_at'] / 1000))} [{e['level']}] "
                   f"{e['source']}/{e['kind']} x{e['n']}: {e['message'][:160]}" for e in errs]
+    return "\n".join(lines)
+
+
+def compact_report(s, deploy="", extras=()):
+    """~15 lines for "dashboard status" (dashboard_status tool); text_report stays for detail."""
+    k = lambda n: f"{n / 1000:.1f}k" if n and n >= 1000 else str(n or 0)
+    lines = [f"DEPLOY: {deploy or '?'}"]
+    m, c, cl = s["model"], s.get("cloud") or {}, s.get("claude") or {}
+    if c.get("enabled"):
+        lines.append(f"MODEL: cloud {c['model']} ${c['cycle']['usd']:.2f} of ${c['credit_usd']:.0f} this cycle, "
+                     f"fallbacks 24h {c['fallbacks_24h']}; local {m['name']} {'ready' if m['ready'] else 'OFF'}")
+    else:
+        lines.append(f"MODEL: local {m['name']} {'ready' if m['ready'] else 'OFF'} (cloud off)")
+    if cl:
+        lines.append(f"CONNECTOR->CLAUDE 7d: {cl['d7']['calls']} calls ~{k(cl['d7']['tokens'])} tokens; top "
+                     + ", ".join(f"{x['tool']} {x['share_pct']}%" for x in cl["by_tool"][:3]))
+    t = s["triage"]["7d"]
+    lines.append(f"TRIAGE 7d: {t['triaged']} verdicts, unclear {t['unclear_pct']}%, unbacked {t['downgraded_pct']}%, "
+                 f"backlog {s['triage']['backlog']}")
+    bad = [r for r in s["recommendations"] if r["sev"] in ("bad", "warn")][:4]
+    lines += [f"WARN [{r['sev']}] {r['area']}: {r['title']}" for r in bad] or ["WARN: none"]
+    errs = [e for e in s["events"] if e["level"] == "error"][:2]
+    lines += [f"ERROR {e['source']}/{e['kind']} x{e['n']}: {e['message'][:110]}" for e in errs]
+    lines += [x for x in extras if x]
+    lines.append("Detail: system_health (more_tools).")
     return "\n".join(lines)

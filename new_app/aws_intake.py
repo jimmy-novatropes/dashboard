@@ -262,13 +262,23 @@ def extract(llm, batch, owner, clients):
     return out
 
 
-def to_item(it, t, n, clients):
+OWNER_DISPLAY = "Jimmy"     # requester shown for the user's own mail (the model sometimes invents a surname)
+
+
+def _requester(raw, owner):
+    raw = str(raw or "").strip()[:200]
+    if owner and owner.lower() in raw.lower():
+        return OWNER_DISPLAY
+    return raw
+
+
+def to_item(it, t, n, clients, owner=""):
     client = str(t.get("client") or "").strip()
     client = next((c for c in clients if c.lower() == client.lower()), "")
     due = str(t.get("due") or "").strip()
     pr = str(t.get("priority") or "normal").lower()
     return {"title": str(t.get("title") or t.get("request"))[:120], "request": str(t.get("request") or "")[:1000],
-            "reason": str(t.get("reason") or "")[:600], "client": client, "requester": str(t.get("requester") or "")[:200],
+            "reason": str(t.get("reason") or "")[:600], "client": client, "requester": _requester(t.get("requester"), owner),
             "due": due if re.match(r"^\d{4}-\d{2}-\d{2}$", due) else "", "priority": pr if pr in ("high", "normal", "low") else "normal",
             "links": [it["link"]] if it.get("link") else [], "source": it["kind"], "status": TASK_STATUS,
             **({"notes": "Draft reply (edit before sending):\n" + str(t["reply_draft"]).strip()[:3000]}
@@ -354,7 +364,7 @@ class Intake(threading.Thread):
                 rows, replies = [], []
                 for it, t in found:
                     per[it["id"]] = per.get(it["id"], 0) + 1
-                    rows.append(to_item(it, t, per[it["id"]], clients))
+                    rows.append(to_item(it, t, per[it["id"]], clients, self.owner))
                     if it["kind"] == "email" and str(t.get("reply_draft") or "").strip():
                         replies.append((it, rows[-1], str(t["reply_draft"]).strip()))
                 res = self.tasks.add(rows) if rows else {"added": []}

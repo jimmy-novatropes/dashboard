@@ -380,7 +380,9 @@ class RepoCheck(threading.Thread):
                 self.event("warning", "repocheck", "loop", self.last_error)
             time.sleep(300)
 
-    def text(self, kind="all", client=""):
+    def text(self, kind="all", client="", detail="summary"):
+        """detail="summary" (default): counts per repo + keys to rotate; "full": every finding."""
+        full = detail == "full"
         n = _norm_name
         want = lambda r: not client or n(r) == n(client) or n(r).startswith(n(client))
         out = []
@@ -393,7 +395,7 @@ class RepoCheck(threading.Thread):
                 tr = [h for h in hits if h["tracked"]]
                 out.append(f"- {repo}: {len(hits)} finding(s), {len(tr)} in tracked files, "
                            f"{sum(1 for h in hits if _is_key(h))} key(s) / token(s) to rotate")
-                for h in sorted(hits, key=lambda h: (not _is_key(h), not h["tracked"], h["file"]))[:8]:
+                for h in (sorted(hits, key=lambda h: (not _is_key(h), not h["tracked"], h["file"]))[:8] if full else []):
                     out.append(f"    {'TRACKED ' if h['tracked'] else ''}{h['file']}{':' + str(h['line']) if h['line'] else ''} "
                                f"{h['rule']} {h['value']}")
             if at and not s:
@@ -405,7 +407,9 @@ class RepoCheck(threading.Thread):
                 if repo == "_duplicates" or not want(repo):
                     continue
                 if v.get("issues") or v.get("error"):
-                    out.append(f"- {repo}: " + "; ".join(v.get("issues") or [v.get("error")]))
+                    iss = v.get("issues") or [v.get("error")]
+                    out.append(f"- {repo}: " + ("; ".join(iss) if full else f"{len(iss)} issue(s): " + "; ".join(i[:50] for i in iss[:2])
+                                                + (" ..." if len(iss) > 2 else "")))
             for g in (hg or {}).get("_duplicates") or []:
                 if not client or any(want(c["repo"]) for c in g["copies"]):
                     out.append(f"- DUPLICATE COPIES {', '.join(c['repo'] for c in g['copies'])}: newest commits in "
@@ -431,7 +435,11 @@ class RepoCheck(threading.Thread):
         if kind in ("all", "stepfunctions"):
             sf = self.sfn(client)
             out.append("STEP FUNCTIONS without Retry / Catch / failure alert (from the infra scan):")
-            for m in sf[:40]:
+            if not full:
+                noalert = [f"{m['profile']} {m['name']}" for m in sf if not m.get("error") and not m.get("catch_to_alert")]
+                out.append(f"- {len(sf)} machine(s) flagged, {len(noalert)} with NO alert on failure: " + ", ".join(noalert[:15])
+                           + ("" if sf else " (all good or not scanned)"))
+            for m in (sf[:40] if full else []):
                 if m.get("error"):
                     out.append(f"- {m['profile']} {m['name']}: can't read ({m['error']})")
                     continue
@@ -439,8 +447,9 @@ class RepoCheck(threading.Thread):
                            f"no Catch: {', '.join(m['no_catch'][:6]) or '-'}; "
                            + ("failures alert via Catch" if m.get("catch_to_alert") else "NO alert on failure"))
             if sf:
-                out.append(f"  Suggested per Task: {SFN_SNIPPET}")
-            elif self.store:
+                if full:
+                    out.append(f"  Suggested per Task: {SFN_SNIPPET}")
+            elif self.store and full:
                 out.append("- all good (or not scanned yet)")
         return "\n".join(out)
 
@@ -470,5 +479,8 @@ class RepoCheck(threading.Thread):
                 if fn:
                     threading.Thread(target=fn, daemon=True).start()
                     return {"text": f"Running {kind} now - check again in a few minutes."}
-            return {"text": self.text(kind, client)}
+            out = self.text(kind, client, q.get("detail") or "summary")
+            if (q.get("detail") or "summary") != "full":
+                out += "\n(Summary. Every finding / snippet: detail='full', narrow with kind= / client=.)"
+            return {"text": out}
         return {"error": "unknown"}

@@ -39,9 +39,13 @@ sample log lines and what the function logged just before. Reply with ONLY a JSO
  "likely_cause": "<= 1 sentence",
  "next_step": "<= 1 sentence, concrete",
  "evidence": "the exact text (copied from the lines) that supports the verdict",
+ "evidence_ids": ["ids of the lines that show the cause, e.g. S1, C12"],
  "confidence": number 0..1}
-Rules: only claim a cause that is visible in the lines and quote it in "evidence"; if nothing in the
-lines shows the cause, use "unclear". A line that only counts things (records=, missing=, skipped=)
+Rules: only claim a cause that is visible in the lines and quote it in "evidence"; list the [S#] / [C#] ids
+of those lines in "evidence_ids"; if nothing in the lines shows the cause, use "unclear".
+Our own AWS permissions / credentials (AccessDenied, not authorized, ExpiredToken, invalid_grant) are ours to fix
+-> "actionable". A partner validation error on the data we send (e.g. HubSpot "Property values were not valid")
+is our payload -> "actionable". A line that only counts things (records=, missing=, skipped=)
 is usually normal progress output, not an error -> "noise".
 "actionable" = needs a code/config fix by the developer. "noise" = harmless / already handled
 (e.g. retried successfully, informational). "external" = caused by a partner service or their data
@@ -366,6 +370,46 @@ _CLAIM_RX = {
 }
 
 
+# ---------------------------------------------------------------- deterministic pre-rules (decide over the model)
+RULES_ON = True
+RULE_OURS_RX = re.compile(r"AccessDenied|UnauthorizedOperation|is not authorized|ExpiredToken|invalid_grant|"
+                          r"\b40[13] (Client Error|Unauthorized|Forbidden)|status(?:_code)?[\"']?\s*[=:]\s*40[13]\b|"
+                          r"HTTP(?: Error)? 40[13]\b", re.I)
+RULE_TRANSIENT_RX = re.compile(r"ConnectionError|ConnectionReset|Connection reset|Connection aborted|ReadTimeout|"
+                               r"ConnectTimeout|Read timed out|\b429\b|Too Many Requests|rate.?limit|"
+                               r"\b50[234]\b|Bad Gateway|Service Unavailable|Gateway Time-?out|Max retries", re.I)
+RULE_NOT_TRANSIENT_RX = re.compile(r"Task timed out after", re.I)    # our Lambda's own timeout: not a partner blip
+RULE_VALIDATION_RX = re.compile(r"Property values were not valid|VALIDATION_ERROR|INVALID_OPTION|"
+                                r"(hubapi|hubspot)[^\n]{0,200}\b400\b|\b400\b[^\n]{0,200}(hubapi|hubspot)", re.I)
+RULE_NOTE_PARTNER_RX = re.compile(r"partner|external|their side|not ours", re.I)
+RULE_PERSIST_HOURS = 6       # transient error seen in more than this many hours of the last 24 -> persistent outage
+RULE_RISE_X = 3              # ...or this many times its usual daily count -> actionable ("persistent partner outage")
+_HEAD_SPLIT = "What the same log stream printed"
+_LINE_ID_RX = re.compile(r"^\[([SC]\d+)\] ?(.*)$", re.M)
+
+
+def pre_rule(user):
+    """Deterministic verdict for well-known error classes, or None. Reads only the pattern head (type, message,
+    samples) so unrelated context lines can't trigger it. Returns (rule_name, verdict, category)."""
+    if not RULES_ON:
+        return None
+    head = user.split(_HEAD_SPLIT, 1)[0]
+    note = (re.search(r"^Team note: (.*)$", head, re.M) or [None, ""])[1]
+    if RULE_OURS_RX.search(head):
+        return "ours:auth/permissions", "actionable", "config / permissions"
+    if RULE_VALIDATION_RX.search(head) and not RULE_NOTE_PARTNER_RX.search(note):
+        return "ours:payload validation", "actionable", "bad or missing data"
+    if RULE_TRANSIENT_RX.search(head) and not RULE_NOT_TRANSIENT_RX.search(head):
+        hrs = re.search(r"Hours seen in the last 24h: (\d+)", head)
+        cnt = re.search(r"Occurrences last 24h: (\d+)(?: \(usually ~([\d.]+)/day\))?", head)
+        persist = hrs and int(hrs.group(1)) > RULE_PERSIST_HOURS
+        rise = cnt and cnt.group(2) and float(cnt.group(2)) > 0 and int(cnt.group(1)) > RULE_RISE_X * float(cnt.group(2))
+        if persist or rise:
+            return "transient but persistent/rising", "actionable", "partner API outage"
+        return "transient partner/network", "external", "partner API outage"
+    return None
+
+
 def check_evidence(res, text):
     """Downgrade a verdict whose category isn't supported by anything in the lines, and drop a quoted
     'evidence' that doesn't actually appear there."""
@@ -373,6 +417,14 @@ def check_evidence(res, text):
     if ev and ev[:60].lower() not in text.lower():
         res["evidence"] = ""
         res["note"] = "quoted evidence not found in the lines"
+    ids = {m.group(1): m.group(2) for m in _LINE_ID_RX.finditer(text)}
+    if ids and res.get("verdict") in ("actionable", "external"):     # numbered input: the cause must cite real lines
+        cited = [i for i in (res.get("evidence_ids") or []) if i in ids]
+        quote = (res.get("evidence") or "")[:60].lower()
+        if not cited or (quote and quote not in " ".join(ids[i] for i in cited).lower()):
+            res.update(verdict="unclear", confidence=min(res.get("confidence") or 0, 0.3),
+                       note="cause not shown in logs")
+            return res
     rx = _CLAIM_RX.get(res.get("category"))
     if rx and not rx.search(text):
         res.update(verdict="unclear", confidence=min(res.get("confidence") or 0, 0.3),
@@ -410,7 +462,19 @@ def judge(llm, user, evidence_text, verify=True, ask=None):
            "summary": str(raw.get("summary", ""))[:400], "likely_cause": str(raw.get("likely_cause", ""))[:300],
            "next_step": str(raw.get("next_step", ""))[:300],
            "confidence": max(0.0, min(1.0, float(raw.get("confidence") or 0))),
-           "evidence": str(raw.get("evidence", ""))[:300]}
+           "evidence": str(raw.get("evidence", ""))[:300],
+           "evidence_ids": [str(x)[:8] for x in (raw.get("evidence_ids") or [])][:8]
+                           if isinstance(raw.get("evidence_ids"), list) else []}
+    res["model_verdict"] = res["verdict"]
+    rule = pre_rule(user)
+    if rule:                                  # deterministic class: the rule decides, the model only explains
+        res.update(verdict=rule[1], decided_by="rule", rule=rule[0], confidence=max(res["confidence"], 0.8))
+        if res["model_verdict"] != rule[1] or res["category"] == "unknown":
+            res["category"] = rule[2]
+        _hook("count", "triage:rule:" + rule[0])
+        res["_model"] = used_model
+        return res
+    res["decided_by"] = "model"
     res = check_evidence(res, evidence_text)
     if verify and res["verdict"] in VERIFY_VERDICTS:
         try:
@@ -476,13 +540,29 @@ class Triage(threading.Thread):
         if ev_rows:
             ev, lines = self.context_fn(ev_rows[0]["id"])
             if lines:
-                ctx_txt = "\n".join(f"{time.strftime('%H:%M:%S', time.localtime(l['ts'] / 1000))} [{l['level']}] "
-                                    f"{l['message'][:600]}" for l in lines[-40:])
-        samples = "\n---\n".join(e["message"][:2500] for e in ev_rows)
+                ctx_txt = "\n".join(f"[C{i}] {time.strftime('%H:%M:%S', time.localtime(l['ts'] / 1000))} [{l['level']}] "
+                                    f"{l['message'][:600]}" for i, l in enumerate(lines[-40:], 1))
+        n = 0
+        parts = []
+        for e in ev_rows:                     # every sample line gets an id the model must cite ([S#])
+            rows_ = []
+            for ln in e["message"][:2500].splitlines() or [""]:
+                n += 1
+                rows_.append(f"[S{n}] {ln}")
+            parts.append("\n".join(rows_))
+        samples = "\n---\n".join(parts)
+        try:
+            with self.store.lock:
+                hrs = self.store.db.execute("SELECT COUNT(DISTINCT hour) FROM pattern_hours WHERE profile=? AND etype=? "
+                                            "AND sig=? AND n > 0 AND hour >= ?",
+                                            (prof, g["etype"], g["sig"], int(time.time() // 3600) - 24)).fetchone()[0]
+        except Exception:
+            hrs = None
         user = (f"Client/account: {prof}\nError type: {g['etype']}\nLevel: {g['level']} "
                 f"({'logged as an error' if g['level'] == 'error' else 'not logged as an error but looks like one'})\n"
                 f"Normalized message: {g['sig']}\nOccurrences last 24h: {g['count']}"
                 + (f" (usually ~{g.get('prev7_daily_avg')}/day)" if g.get("prev7_daily_avg") is not None else "")
+                + (f"\nHours seen in the last 24h: {hrs}" if hrs is not None else "")
                 + f"\nLog groups: {', '.join(list(g['log_groups'])[:5])}\n"
                 + (f"Team note: {g['note']}\n" if g.get("note") else "")
                 + f"\nSample lines:\n{samples}\n\nWhat the same log stream printed around the latest one:\n{ctx_txt}")

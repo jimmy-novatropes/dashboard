@@ -17,7 +17,10 @@ EVERY_MINUTES = 60
 LOOKBACK_DAYS = 30                 # threads whose last message is older than this are left alone
 NUDGE_BUSINESS_DAYS = 3            # Mon-Fri days without a reply before a nudge draft
 NUDGE_DRAFTS = True                # False = list only, no drafts
-NUDGE_DRAFTS_PER_DAY = 5
+NUDGE_DRAFTS_PER_DAY = 3
+NUDGE_ONE_PER_CLIENT_DAY = True    # at most one nudge per client (or per vendor case) per day
+NUDGE_VENDOR_TICKETS = False       # vendor support tickets: list only, no nudge draft
+CASE_RX = re.compile(r"(?:case|ticket|request)\s*(?:#|no\.?|number)?\s*:?\s*([A-Z0-9-]{4,})", re.I)
 MAX_NUDGES_PER_THREAD = 2          # after this many unanswered nudges the thread just stays on the list
 VENDOR_DOMAINS = ("thryv.com", "keap.com", "stripe.com", "hubspot.com", "acap", "amazon.com", "aws.amazon.com",
                   "netsuite.com", "oracle.com", "zendesk.com", "atlassian", "gorgias.com", "pdfmonkey.io", "absorblms.com")
@@ -144,16 +147,59 @@ class Waiting(threading.Thread):
         finally:
             self.busy = False
 
+    @staticmethod
+    def group_key(r):
+        """Same client + same case number / normalized subject = one conversation (several Gmail threads)."""
+        subj = r.get("subject") or ""
+        m = CASE_RX.search(subj)
+        norm = m.group(1).upper() if m else re.sub(r"^((re|fwd?|aw)\s*:\s*)+", "", subj.lower()).strip()[:60]
+        return ((r.get("client") or r.get("who") or "").lower(), norm)
+
+    def _thread_gone(self, tid):
+        """Gmail thread deleted (404) -> True. Any other problem -> False (try the draft as before)."""
+        try:
+            import aws_intake
+            sess = aws_intake.gmail_session(self.drafts.here)
+            r = sess.get(f"{aws_intake.GMAIL_API}/threads/{tid}", params={"format": "minimal"}, timeout=30)
+            return r.status_code == 404
+        except Exception:
+            return False
+
     def nudge(self):
         day0 = int(time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d")) * 1000)
         made = self._q("SELECT COUNT(*) FROM waiting WHERE nudged_at >= ?", (day0,))[0][0]
-        for r in self.items():
+        today = self._q("SELECT client, who, subject FROM waiting WHERE nudged_at >= ?", (day0,))
+        done_groups = {self.group_key({"client": c, "who": w, "subject": sj}) for c, w, sj in today}
+        done_clients = {g[0] for g in done_groups if g[0]}
+        with self.lock:
+            newest = dict(self.db.execute("SELECT client, MAX(last) FROM items WHERE kind='email' AND client != '' "
+                                          "GROUP BY client").fetchall())
+        rows = self.items()
+        latest_in_group = {}
+        for r in rows:
+            g = self.group_key(r)
+            if r["last"] > latest_in_group.get(g, (0, None))[0]:
+                latest_in_group[g] = (r["last"], r["key"])
+        for r in sorted(rows, key=lambda x: -x["last"]):
             if made >= NUDGE_DRAFTS_PER_DAY:
                 return
             if r["business_days"] < NUDGE_BUSINESS_DAYS or r["nudged_last"] == r["last"] or \
                     (r["nudges"] or 0) >= MAX_NUDGES_PER_THREAD:
                 continue
+            if r["kind"] == "vendor ticket" and not NUDGE_VENDOR_TICKETS:
+                continue
+            g = self.group_key(r)
+            if g in done_groups or latest_in_group.get(g, (0, r["key"]))[1] != r["key"]:
+                continue                                       # same case already nudged today / a newer thread exists
+            if NUDGE_ONE_PER_CLIENT_DAY and g[0] and g[0] in done_clients:
+                continue
+            if r["client"] and (newest.get(r["client"]) or 0) > r["last"]:
+                continue                                       # newer mail with this client since: talk is ongoing
             tid = r["key"].split(":", 1)[1]
+            if self._thread_gone(tid):
+                self.ignore(r["key"])
+                self.event("info", "waiting", "nudge", f"thread gone in Gmail, dropped: {r['subject'][:80]}")
+                continue
             intent = (f"Short, friendly follow-up in the same thread: it's been {r['business_days']} business days. "
                       f"Ask {r['who'] or 'them'} about: {r['what'] or r['subject']}. 2-4 sentences, no new asks, no blame.")
             did = self.drafts.create(r["client"] or "", "email", intent=intent, thread_id=tid, source="nudge", ref=r["key"])
@@ -161,6 +207,8 @@ class Waiting(threading.Thread):
                     "WHERE key=?", (r["last"], _now_ms(), did, _now_ms(), r["key"]))
             self.event("info", "waiting", "nudge", f"nudge draft #{did}: {r['client'] or '-'} - {r['subject'][:80]}")
             made += 1
+            done_groups.add(g)
+            done_clients.add(g[0])
 
     def run(self):
         time.sleep(300)
@@ -194,8 +242,20 @@ class Waiting(threading.Thread):
             ts = self.tasks.list(status="waiting", client=client, limit=60)
         except Exception:
             return []
-        return [{"id": t["id"], "client": t.get("client") or "", "title": t["title"], "since": t.get("updated") or t.get("created"),
-                 "business_days": business_days(t.get("updated") or t.get("created") or _now_ms())} for t in ts]
+        since = {}
+        try:                                  # when it went to "waiting" (item_log), not the last notes edit
+            with self.tasks.lock:
+                for iid, at in self.tasks.db.execute(
+                        "SELECT item_id, MAX(at) FROM item_log WHERE change LIKE '%status: % -> waiting%' GROUP BY item_id"):
+                    since[iid] = at
+        except Exception:
+            pass
+        out = []
+        for t in ts:
+            ws = since.get(t["id"]) or t.get("created") or t.get("updated") or _now_ms()
+            out.append({"id": t["id"], "client": t.get("client") or "", "title": t["title"], "since": ws,
+                        "business_days": business_days(ws)})
+        return out
 
     def ignore(self, key):
         self._q("UPDATE waiting SET ignored_last=last, updated=? WHERE key=?", (_now_ms(), key))

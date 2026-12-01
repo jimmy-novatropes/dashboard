@@ -2788,6 +2788,32 @@ def make_handler(store, workers, cfg):
                     return self.json({"error": str(ex)})
                 HEALTH._snap = None
                 return self.json(r)
+            if u.path == "/api/health/compact":      # dashboard_status: ~15 lines instead of the full health text
+                snap = HEALTH.snapshot(LLM, TRIAGE, DRAIN, cfg["keep_hours"])
+                try:
+                    with open(os.path.join(HERE, "last_deploy.json"), encoding="utf-8") as f:
+                        ld = json.load(f)
+                    import subprocess
+                    head = subprocess.run(["git", "log", "-1", "--format=%h %cd", "--date=format:%m-%d %H:%M"],
+                                          cwd=HERE, capture_output=True, text=True, timeout=10).stdout.strip()
+                    dep = f"{head} (deployed {ld.get('at', '?')})"
+                except Exception as ex:
+                    dep = f"unknown ({type(ex).__name__})"
+                extras = []
+                if QUALITY:
+                    try:
+                        extras.append(QUALITY.eval_text(1).splitlines()[0])
+                        vr = QUALITY.verdicts(24)
+                        bad = [f"{r['profile']} {r['function']} {r['verdict']}" for r in vr if r["verdict"] in ("worse", "new errors")]
+                        extras.append(f"DEPLOY VERDICTS 24h: {len(vr)}" + (f", need a look: {'; '.join(bad[:4])}" if bad else ", none bad"))
+                    except Exception as ex:
+                        extras.append(f"QUALITY: {type(ex).__name__}")
+                for nm, mod in (("WAITING", WAITING), ("REPO CHECKS", REPOCHECK), ("REPORTS", REPORTS)):
+                    try:
+                        extras.append(f"{nm}: {(mod.short() if mod else '') or 'nothing flagged'}"[:240])
+                    except Exception as ex:
+                        extras.append(f"{nm}: {type(ex).__name__}")
+                return self.send(200, aws_health.compact_report(snap, dep, extras), "text/plain; charset=utf-8")
             if u.path in ("/api/health", "/api/health/text"):
                 snap = HEALTH.snapshot(LLM, TRIAGE, DRAIN, cfg["keep_hours"], force=bool(q.get("force")))
                 if u.path.endswith("/text"):

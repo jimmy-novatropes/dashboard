@@ -80,6 +80,8 @@ PATTERNS_BRIEF_LIMIT = 12        # list_error_patterns brief: one line per patte
 TASKS_TITLE_CHARS = 100          # tasks_list brief: title shortened to this many characters
 TASKS_FULL_MAX = 25              # tasks_list detail="full": whole entries for the first N (not-done first; limit= raises it)
 TASKS_LIST_PROPOSED = False      # tasks_list default: list "proposed" (intake inbox) items one by one; False = only count them
+TASKS_REPEAT_MIN = 30           # tasks_list called again with the same args within this many minutes and nothing changed
+                                # -> one line ("unchanged since ..."); fresh=True forces the full list
 MORE_TOOLS_DESC_CHARS = 45       # more_tools() list: description characters per tool (args="help" = full description)
 REPO_MAP_ENTRIES = 100           # repo_map without focus: files listed (max_entries= raises it)
 REPO_MAP_SYMS = 6                # repo_map: function names shown per file
@@ -503,7 +505,7 @@ def digested(what):
 TOOLS_MODE = os.environ.get("AWS_ERROR_FEED_TOOLS", "core").strip().lower()
 CORE = {"morning_brief", "ask_tower", "research", "code_change", "clients_status", "investigate", "fix_brief",
         "list_error_patterns", "get_log_lines", "get_line_context", "find_code", "local_read", "local_run",
-        "tasks_list", "review_change", "personal_add", "personal_list", "new_repo", "project_context", "history_check", "draft_message", "client_status"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
+        "tasks_list", "review_change", "dashboard_status", "personal_add", "personal_list", "new_repo", "project_context", "history_check", "draft_message", "client_status"}       # the rest (tasks_add, tasks_update, outline, ...): more_tools()
 CORE |= {x.strip() for x in os.environ.get("AWS_ERROR_FEED_EXTRA_TOOLS", "").split(",") if x.strip()}
 REGISTRY, EXPOSED = {}, set()
 
@@ -1637,12 +1639,13 @@ def reports(client: str = "", name: str = "", run: bool = False, candidates: boo
 
 @tool()
 @guard
-def repo_checks(kind: str = "all", client: str = "", run: bool = False) -> str:
+def repo_checks(kind: str = "all", client: str = "", run: bool = False, detail: str = "summary") -> str:
     """Weekly repo checks: kind = secrets (masked secret sweep of existing files), hygiene (big .git, .gitignore,
     tracked junk / data, duplicate copies), drift (sandbox vs prod copies, new differences only), stepfunctions
     (Task states without Retry / Catch / failure alert), all. run=True re-runs secrets / hygiene / drift now.
+    detail="summary" (default) = counts per repo + keys to rotate; detail="full" = every finding (narrow with kind/client).
     kind='drift_accept', client=<pair name> accepts the current differences of that pair as the new baseline."""
-    r = api("/api/repocheck", kind=kind, client=client, run=1 if run else "")
+    r = api("/api/repocheck", kind=kind, client=client, run=1 if run else "", detail=detail)
     return r.get("error") or r.get("text") or "No data yet."
 
 
@@ -3209,13 +3212,17 @@ def scaffold_add(repo: str) -> str:
 
 
 # --------------------------------------------------------------------------- core tool set + the rest on demand
+_MORE_TOOLS_LIST = ""     # the catalogue is fixed for the life of the connector process
 @mcp.tool()
 @guard
 def more_tools(name: str = "", args: str = "{}") -> str:
     """Every other aws-error-feed tool (infrastructure, schedules, deploys, partner APIs, notes, mutes,
     reports, runs, history, system_health, project_priority, switch_model...). Call with no name for the
-    list, then more_tools(name, args=JSON); args="help" gives that tool's full description."""
+    list (once per chat - it doesn't change), then more_tools(name, args=JSON); args="help" = full description."""
     import inspect
+    global _MORE_TOOLS_LIST
+    if not name and _MORE_TOOLS_LIST:
+        return _MORE_TOOLS_LIST
     if not name:
         rows = []
         for n, f in sorted(REGISTRY.items()):
@@ -3225,8 +3232,9 @@ def more_tools(name: str = "", args: str = "{}") -> str:
             d = " ".join((f.__doc__ or "").split())
             d = d[:MORE_TOOLS_DESC_CHARS].rsplit(" ", 1)[0] + "…" if len(d) > MORE_TOOLS_DESC_CHARS else d
             rows.append(f"{n}({sig}): {d}")
-        return ("more_tools(name=\"<tool>\", args='{\"param\": value}'); args=\"help\" = full description.\n"
-                + "\n".join(rows))
+        _MORE_TOOLS_LIST = ("more_tools(name=\"<tool>\", args='{\"param\": value}'); args=\"help\" = full description.\n"
+                            + "\n".join(rows))
+        return _MORE_TOOLS_LIST
     f = REGISTRY.get(name)
     if not f:
         return f"Unknown tool {name!r}. Call more_tools() for the list."
@@ -3269,7 +3277,7 @@ def _task_line(it, today):
 @tool()
 @guard
 def tasks_list(status: str = "", client: str = "", search: str = "", done_days: float = 7,
-               detail: str = "brief", limit: int = 0) -> str:
+               detail: str = "brief", limit: int = 0, fresh: bool = False) -> str:
     """The user's task list kept in the dashboard (tasks.db, local only). Default: everything not done
     + items done in the last done_days. status: open | in_progress | waiting | done | proposed (from the daily
     mail/meeting intake, waiting for accept) | dismissed | all (comma list ok) | ready (only tasks that carry a
@@ -3277,7 +3285,24 @@ def tasks_list(status: str = "", client: str = "", search: str = "", done_days: 
     detail="brief" (default): one line per task (id, status, priority, due, client, title), done items only
     counted unless status asks for them; proposed items only counted unless status/client/search asks for them.
     detail="full": + request, reason, links, ref for the first `limit` tasks (default 25; narrow with client/search).
-    Call this before tasks_add (e.g. when turning recent emails into tasks) to see what is already tracked."""
+    Call this before tasks_add (e.g. when turning recent emails into tasks) to see what is already tracked.
+    Same call again within 30 min with nothing changed -> "unchanged" one-liner (fresh=True for the full list)."""
+    out = _tasks_list(status, client, search, done_days, detail, limit)
+    key = (status, client, search, done_days, detail, limit)
+    h = hash(out.split("\n", 1)[-1])                # ignore the header (counts are in the body too)
+    prev = _TASKS_SEEN.get(key)
+    now = time.time()
+    if not fresh and prev and prev[0] == h and now - prev[1] < TASKS_REPEAT_MIN * 60:
+        return (f"Unchanged since {time.strftime('%H:%M', time.localtime(prev[1]))} ({out.splitlines()[0]}). "
+                "Use the list you already have; fresh=True to print it again.")
+    _TASKS_SEEN[key] = (h, now)
+    return out
+
+
+_TASKS_SEEN = {}      # (args) -> (hash of the answer, when it was last printed in full)
+
+
+def _tasks_list(status, client, search, done_days, detail, limit):
     if status == "ready":
         r = api("/api/tasks/ready", client=client)
         if r.get("error"):
@@ -3514,6 +3539,18 @@ def switch_model(name: str = "", num_ctx: int = 0, download: bool = False) -> st
         out.append(f"Download {n}: " + (f"failed - {p['error']}" if p.get("error") else "done" if p.get("done") else f"{p['status']} {p['pct']}%"))
     out.append("Compare models with system_health (day-by-day table records which model each day used).")
     return finish(out)
+
+
+@tool()
+@guard
+def dashboard_status() -> str:
+    """"Dashboard status" in ~15 lines: deploy commit / time, model + cloud cost, connector tokens 7d, warnings,
+    triage eval, deploy verdicts, waiting / repo-check / report one-liners. system_health (more_tools) = full detail."""
+    try:
+        with urllib.request.urlopen(f"{base()}/api/health/compact", timeout=40) as r:
+            return finish([r.read().decode("utf-8")])
+    except urllib.error.HTTPError as ex:
+        return f"Compact status not on the tower yet (HTTP {ex.code}) - deploy, or use system_health via more_tools."
 
 
 @tool()

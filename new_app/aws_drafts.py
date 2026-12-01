@@ -591,7 +591,7 @@ def _install_voice(cls):
                 who = m.group(1)
                 continue
             if line and any(n.lower() in who.lower() for n in OWNER_NAMES):
-                mine.append(re.sub(r"\s*\(\d{1,2}:\d{2}(:\d{2})?\)\s*$", "", line))
+                mine.append(re.sub(r"^[-*\u2022]\s*", "", re.sub(r"\s*\(\d{1,2}:\d{2}(:\d{2})?\)\s*$", "", line)))
         title = t.get("title") or "meeting"
         day = time.strftime("%Y-%m-%d", time.localtime(at / 1000))
         if self.tasks and mine:
